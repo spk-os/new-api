@@ -39,31 +39,37 @@ func TestIsTierRequest(t *testing.T) {
 }
 
 // TestNextTierCandidate_OrderAndSkips protects the failover target choice:
-// the first candidate with a different channel wins; the just-failed
-// channel, cooldown providers and unresolvable (no-channel) candidates are
-// skipped; exhaustion reports ok=false.
+// the first candidate with a usable channel wins and unresolvable
+// (no-channel) candidates are skipped. Provider cooldown is deliberately not
+// a skip reason — the failed provider is cooling down by the time the next
+// candidate is chosen, and the chain order is the admin's contract.
 func TestNextTierCandidate_OrderAndSkips(t *testing.T) {
 	c := &gin.Context{}
 	plan := tierPlan(
-		tierCand("zen", 2, "kimiB"),  // cooldown provider
-		tierCand("mimo", 0, "hy3"),   // unresolvable channel
-		tierCand("dev", 4, "step-5"), // expected pick
+		tierCand("zen", 2, "kimiB"),
+		tierCand("mimo", 0, "hy3"), // unresolvable channel
+		tierCand("dev", 4, "step-5"),
 	)
 
 	ForceProviderCooldown("zen")
 	t.Cleanup(func() { ResetProviderHealth("zen") })
 
-	// Failed channel 1 is not in the plan: the cooldown and unresolvable
-	// candidates must still be skipped, dev is the first usable pick.
 	got, ok := NextTierCandidate(c, plan, 1)
+	require.True(t, ok)
+	assert.Equal(t, "zen", got.ProviderId, "a cooling-down provider stays in the chain order")
+	assert.Equal(t, 2, got.ChannelId)
+
+	// Channel 2 is now tried: mimo has no channel, dev is the next pick.
+	c.Set("use_channel", []string{"2"})
+	got, ok = NextTierCandidate(c, plan, 2)
 	require.True(t, ok)
 	assert.Equal(t, "dev", got.ProviderId)
 	assert.Equal(t, 4, got.ChannelId)
 
-	// Dev's own channel fails → tier exhausted (zen cooling down, mimo has
-	// no channel).
-	_, ok3 := NextTierCandidate(c, plan, 4)
-	assert.False(t, ok3, "tier with every other candidate unusable must report exhaustion")
+	// Every channel tried → the tier is exhausted.
+	c.Set("use_channel", []string{"2", "4"})
+	_, ok = NextTierCandidate(c, plan, 4)
+	assert.False(t, ok, "tier with every candidate tried must report exhaustion")
 }
 
 // TestNextTierCandidate_NeverReturnsTriedChannel protects the anti-ping-pong

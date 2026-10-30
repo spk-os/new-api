@@ -92,8 +92,9 @@ func orderedDispatchModels(profile *EffectiveProfile, requestModel string) []str
 // listed models by config position (-1 for models not on the list). GateRank
 // is stamped on every candidate of the dispatch model — an admin listing a
 // model means that model first, whatever provider serves it — which is what
-// puts the whole model ahead of the rest as the primary target. No-op when
-// there is no ordered list.
+// puts the whole model ahead of the rest as the primary target. Every listed
+// candidate is also marked OrderedChain so the retry layer may fail over
+// along the list; no-op when there is no ordered list.
 func stampOrderedChain(out []*Candidate, list []string, now time.Time) {
 	if len(list) == 0 {
 		return
@@ -127,7 +128,9 @@ func stampOrderedChain(out []*Candidate, list []string, now time.Time) {
 			continue
 		}
 		cand.GateRank = r
-		cand.OrderedChain = cand.ActualModel == dispatch
+		// Every listed model is a failover link; the retry layer walks them
+		// in GateRank order so a failing head falls through to the tail.
+		cand.OrderedChain = true
 	}
 }
 
@@ -140,8 +143,10 @@ func prependChainModel(out []*Candidate, list []string, now time.Time) []*Candid
 	if len(list) == 0 || len(out) == 0 {
 		return out
 	}
+	// Only the dispatch model (GateRank 0) belongs at the front; other chain
+	// links may already be present further back without making it a no-op.
 	for _, cand := range out {
-		if cand != nil && cand.OrderedChain {
+		if cand != nil && cand.OrderedChain && cand.GateRank == 0 {
 			return out
 		}
 	}
@@ -170,16 +175,29 @@ func prependChainModel(out []*Candidate, list []string, now time.Time) []*Candid
 // model_name_mapping replacement list (the mapping middleware recorded the
 // chain). The chain models carry no capability list — the mapped model is an
 // explicit admin intent — but their order is still a failover priority.
+// mappingChainActive reports whether ModelNameMappingMiddleware rewrote this
+// request to the head of an ordered mapping chain (head plus failover
+// targets).
 func mappingChainActive(c *gin.Context) bool {
-	if c == nil {
-		return false
-	}
-	_, ok := c.Get(mappingChainContextKey)
-	return ok
+	return len(mappingChainModels(c)) > 1
 }
 
 func BuildCandidates(profile *EffectiveProfile, requestModel string, opts *GatewayOptions) []*Candidate {
 	return buildCandidates(profile, requestModel, opts, nil)
+}
+
+// onMappingChain reports whether model is a member of the mapping chain, by
+// name or through a configured model alias that expands to it.
+func onMappingChain(chain []string, profile *EffectiveProfile, model string) bool {
+	for _, member := range chain {
+		if member == model {
+			return true
+		}
+		if profile != nil && profile.Routing != nil && aliasMatch(profile.Routing.ModelAliases, member, model) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildCandidates(profile *EffectiveProfile, requestModel string, opts *GatewayOptions, c *gin.Context) []*Candidate {
@@ -220,6 +238,13 @@ func buildCandidates(profile *EffectiveProfile, requestModel string, opts *Gatew
 		if opts != nil && len(opts.PreferProviders) > 0 && !contains(opts.PreferProviders, pid) {
 			continue
 		}
+		// A model_name_mapping chain request reaches this function with the body
+		// already rewritten to the chain head. Providers usually list the chain
+		// models under their real names, not the mapped head, so every chain
+		// member reachable from this provider is expanded as a candidate of that
+		// group; stampOrderedChain then gives them their list position and the
+		// retry layer fails over along the list.
+		chain := mappingChainModels(c)
 		for _, mg := range sortByOrder(p.Models) {
 			if mg == nil || !mg.Enabled {
 				continue
@@ -233,7 +258,7 @@ func buildCandidates(profile *EffectiveProfile, requestModel string, opts *Gatew
 						continue
 					}
 				}
-				if !matchModel(m, mg, requestModel, profile) {
+				if !matchModel(m, mg, requestModel, profile) && (!mappingChainActive(c) || !onMappingChain(chain, profile, m)) {
 					continue
 				}
 				cand := newCandidate(pid, p, mg, m)

@@ -21,6 +21,10 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		if requestedModelFrom(c) == "" {
+			c.Next()
+			return
+		}
 		cfg := GetConfig()
 		if cfg == nil {
 			c.Next()
@@ -34,6 +38,42 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 		}
 		if group.Enabled != nil && !*group.Enabled {
 			c.Next()
+			return
+		}
+		// The middleware is registered globally and again on the relay route
+		// groups, so it runs twice per relay request. The second pass sees
+		// the plan left by the first and the concrete model the first pass
+		// rewrote the body to; rebuilding the plan there would replace the
+		// sized chain with a chain-less one. Keep the existing plan when it
+		// was sized for that model.
+		//
+		// A model_name_mapping request keeps its original model name on the
+		// second pass and its ordered chain is rebuilt first: the planned
+		// frontier is the chain head (the model the mapping middleware rewrote
+		// the body to), not whichever model the client sent.
+		reusePlan := func(existing *GatewayPlan, modelName string) {
+			// The client did not name a tier: the concrete model here is the
+			// one the plan relayed to. Record it so the retry loop can tell
+			// which model the plan currently serves.
+			if existing.ReloadModel == "" && modelName != "" {
+				existing.ReloadModel = modelName
+				existing.ReloadOptions = parseGatewayOptions(c)
+			}
+			c.Next()
+		}
+		if existing := GetGatewayPlanFromContext(c); existing != nil && mappingChainActive(c) {
+			if planned := planFrontierModel(existing); planned != "" && mappingChainModels(c)[0] == planned {
+				reusePlan(existing, planned)
+				return
+			}
+		}
+		concreteRequested := ""
+		if m := requestedModelFrom(c); m != "" && !isVirtualModelName(m) {
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, m)
+			concreteRequested = m
+		}
+		if existing := GetGatewayPlanFromContext(c); concreteRequested != "" && existing != nil && planCoversModel(existing, concreteRequested) {
+			reusePlan(existing, concreteRequested)
 			return
 		}
 
@@ -54,87 +94,11 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 			common.SetContextKey(c, constant.ContextKeyGatewayRequestedModel, requestedModel)
 		}
 
-		var plan *GatewayPlan
-		var stickyHit bool
-		if common.GatewayAffinityEnabled && prof.Affinity != nil && prof.Affinity.Enabled && stickyEnabled(opts, c) && clientId != "" && taskId != "" {
-			if rec := GetAffinityBinding(clientId, taskId); rec != nil && !rec.Broken {
-				if cand := candidateFromBinding(cfg, rec, prof); cand != nil {
-					// Daily tier drift check: a circuit-broken sticky provider
-					// must always be dropped, and a healthy one is dropped when
-					// it trails the best reachable tier by more than one
-					// (one-tier gap keeps the session sticky).
-					if shouldBreakAffinityByDailyTier(cand, prof, requestedModel, opts) {
-						BreakAffinityBinding(clientId, taskId)
-					} else {
-						plan = &GatewayPlan{
-							Profile:     prof,
-							Retry:       prof.ProviderRetry,
-							Candidates:  []*Candidate{cand},
-							AffinityHit: true,
-							Affinity:    prof.Affinity,
-						}
-						// Tier requests keep the full tier candidate chain
-						// behind the sticky candidate so the retry layer can
-						// fail over across the tier's other models when the
-						// bound provider fails (cross-model failover).
-						appendTierFallbackCandidates(plan, prof, requestedModel, c)
-						stickyHit = true
-						if prof.Affinity.Binding != nil && prof.Affinity.Binding.ExtendOnAccess {
-							ttl := time.Duration(prof.Affinity.Binding.TTL) * time.Second
-							maxTTL := time.Duration(prof.Affinity.Binding.MaxTTL) * time.Second
-							ExtendAffinityBinding(rec, ttl, maxTTL)
-						}
-					}
-				}
-			}
-		}
-		if plan == nil {
-			cands := buildCandidates(prof, requestedModel, opts, c)
-			// Daily token-tier scheduling: reorder by today's usage tier
-			// (outranks the static order) and drop circuit-broken providers.
-			// When every candidate is broken, short-circuit with 403 — the
-			// request must not fall through to the native channel path.
-			cands, allBroken := ApplyDailyTierScheduling(cands)
-			if allBroken {
-				abortWithGatewayDailyTierBroken(c, requestedModel)
-				return
-			}
-			// Session balancing: spread distinct sessions across equal-priority
-			// providers (reorders the first equal-priority block in place).
-			if sid := ExtractSessionId(c); sid != "" {
-				SessionBalanceCandidates(cands, sid)
-			}
-			plan = &GatewayPlan{Profile: prof, Retry: prof.ProviderRetry, Candidates: cands, Affinity: prof.Affinity}
-			if isTierName(requestedModel) && tierConfigured(prof, requestedModel) {
-				plan.TierRequest = requestedModel
-			}
-			// An ordered dispatch list (capability/alias list or mapping
-			// chain) makes the listed models a failover chain: when the first
-			// model fails the retry layer moves to the next listed model.
-			if plan.TierRequest == "" && planHasChain(cands) {
-				plan.ChainRequest = orderedDispatchModel(cands)
-			}
-		}
-
-		var picked *Candidate
-		for _, cand := range plan.Candidates {
-			if IsProviderInCooldown(cand.ProviderId) {
-				continue
-			}
-			if id, ok := resolveChannelId(cand); ok {
-				cand.ChannelId = id
-				picked = cand
-				break
-			}
-		}
-		if picked == nil {
+		plan, picked, ok := BuildGatewayPlan(c, cfg, clientId, taskId, groupName, prof, requestedModel, opts)
+		if !ok {
 			c.Next()
 			return
 		}
-
-		// Record the picked provider+model identity so the retry layer's
-		// chain failover never re-offers a model that was already attempted.
-		RecordUsedModel(c, picked)
 
 		common.SetContextKey(c, constant.ContextKeyGatewayPlan, plan)
 		common.SetContextKey(c, constant.ContextKeyGatewayLockedChannelId, picked.ChannelId)
@@ -146,9 +110,11 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 		// body contains a virtual model name like "auto-document".
 		if requestedModel != picked.ActualModel {
 			rewriteRequestBodyModel(c, picked.ActualModel)
+			plan.ReloadModel = picked.ActualModel
+			plan.ReloadOptions = opts
 		}
 
-		if !stickyHit && common.GatewayAffinityEnabled && prof.Affinity != nil && prof.Affinity.Enabled && stickyEnabled(opts, c) && clientId != "" && taskId != "" {
+		if common.GatewayAffinityEnabled && prof.Affinity != nil && prof.Affinity.Enabled && stickyEnabled(opts, c) && clientId != "" && taskId != "" && !plan.AffinityHit {
 			ttl := time.Duration(0)
 			if prof.Affinity.Binding != nil {
 				ttl = time.Duration(prof.Affinity.Binding.TTL) * time.Second
@@ -167,12 +133,205 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 			if h == "" {
 				h = "X-Gateway-Notice"
 			}
-			if !stickyHit {
+			if !plan.AffinityHit {
 				c.Header(h, "no-affinity")
 			}
 		}
 		c.Next()
 	}
+}
+
+// BuildGatewayPlan sizes the candidate chain for the request and picks the
+// first usable candidate. It is the single place that decides whether the
+// request is a tier or ordered-dispatch (model chain) request. ok is false
+// when no candidate can be served, in which case the request must fall
+// through to the native channel path.
+func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupName string, prof *EffectiveProfile, requestedModel string, opts *GatewayOptions) (*GatewayPlan, *Candidate, bool) {
+	var plan *GatewayPlan
+	if common.GatewayAffinityEnabled && prof.Affinity != nil && prof.Affinity.Enabled && stickyEnabled(opts, c) && clientId != "" && taskId != "" {
+		if rec := GetAffinityBinding(clientId, taskId); rec != nil && !rec.Broken {
+			if cand := candidateFromBinding(cfg, rec, prof); cand != nil {
+				// Daily tier drift check: a circuit-broken sticky provider
+				// must always be dropped, and a healthy one is dropped when
+				// it trails the best reachable tier by more than one
+				// (one-tier gap keeps the session sticky).
+				if shouldBreakAffinityByDailyTier(cand, prof, requestedModel, opts) {
+					BreakAffinityBinding(clientId, taskId)
+				} else {
+					plan = &GatewayPlan{
+						Profile:     prof,
+						Retry:       prof.ProviderRetry,
+						Candidates:  []*Candidate{cand},
+						AffinityHit: true,
+						Affinity:    prof.Affinity,
+					}
+					// Tier requests keep the full tier candidate chain
+					// behind the sticky candidate so the retry layer can
+					// fail over across the tier's other models when the
+					// bound provider fails (cross-model failover).
+					appendTierFallbackCandidates(plan, prof, requestedModel, c)
+					if prof.Affinity.Binding != nil && prof.Affinity.Binding.ExtendOnAccess {
+						ttl := time.Duration(prof.Affinity.Binding.TTL) * time.Second
+						maxTTL := time.Duration(prof.Affinity.Binding.MaxTTL) * time.Second
+						ExtendAffinityBinding(rec, ttl, maxTTL)
+					}
+				}
+			}
+		}
+	}
+	if plan == nil {
+		cands := buildCandidates(prof, requestedModel, opts, c)
+		// Daily token-tier scheduling: reorder by today's usage tier
+		// (outranks the static order) and drop circuit-broken providers.
+		// When every candidate is broken, short-circuit with 403 — the
+		// request must not fall through to the native channel path.
+		cands, allBroken := ApplyDailyTierScheduling(cands)
+		if allBroken {
+			abortWithGatewayDailyTierBroken(c, requestedModel)
+			return nil, nil, false
+		}
+		// Session balancing: spread distinct sessions across equal-priority
+		// providers (reorders the first equal-priority block in place).
+		if sid := ExtractSessionId(c); sid != "" {
+			SessionBalanceCandidates(cands, sid)
+		}
+		plan = &GatewayPlan{Profile: prof, Retry: prof.ProviderRetry, Candidates: cands, Affinity: prof.Affinity}
+		if isTierName(requestedModel) && tierConfigured(prof, requestedModel) {
+			plan.TierRequest = requestedModel
+		}
+		// An ordered dispatch list (capability/alias list or mapping chain)
+		// makes the listed models a failover chain: when the first model
+		// fails the retry layer moves to the next listed model.
+		if plan.TierRequest == "" && planHasChain(cands) {
+			plan.ChainRequest = orderedDispatchModel(cands)
+		}
+	}
+
+	var picked *Candidate
+	// Bind every candidate to its own channel up front: chain failover picks
+	// a later candidate directly, and may even pick one that shares the
+	// picked channel (another model of the same provider), so the picked
+	// candidate alone cannot identify the channel that failed.
+	for _, cand := range plan.Candidates {
+		if id, ok := resolveChannelId(cand); ok {
+			cand.ChannelId = id
+		}
+	}
+	for _, cand := range plan.Candidates {
+		if IsProviderInCooldown(cand.ProviderId) || cand.ChannelId <= 0 {
+			continue
+		}
+		picked = cand
+		break
+	}
+	if picked == nil {
+		return nil, nil, false
+	}
+	// Record the provider's other channel serving the same model (if any) as
+	// the candidate's failover channel, so a channel that is gone or disabled
+	// mid-request can still serve this model from the same provider.
+	picked.FailoverChannelId = resolveFailoverChannelId(picked, cfg)
+	// Record the picked provider+model identity so the retry layer's chain
+	// failover never re-offers a model that was already attempted.
+	RecordUsedModel(c, picked)
+	return plan, picked, true
+}
+
+// isVirtualModelName reports whether model is a gateway virtual model ("auto",
+// "auto-free" or any auto-<capability>), i.e. a name the strategy middleware
+// rewrites to a concrete upstream model.
+func isVirtualModelName(modelName string) bool {
+	return modelName == "auto" || modelName == "auto-free" || strings.HasPrefix(modelName, "auto-")
+}
+
+// planCoversModel reports whether plan was sized for modelName — its tier,
+// its chain head, or a listed candidate — i.e. whether it is the plan the
+// strategy pass built before rewriting the body to modelName.
+func planCoversModel(plan *GatewayPlan, modelName string) bool {
+	if plan == nil {
+		return false
+	}
+	if plan.ReloadModel == modelName || plan.TierRequest == modelName || plan.ChainRequest == modelName {
+		return true
+	}
+	for _, cand := range plan.Candidates {
+		if cand != nil && cand.ActualModel == modelName {
+			return true
+		}
+	}
+	return false
+}
+
+// planFrontierModel returns the model the plan has already committed to: the
+// tier it was sized for, or the ordered chain's current model (the plan head
+// that has not been failed over past yet). Used to recognise the second
+// strategy pass, whose body still names the client's model. Empty for plain
+// plans.
+func planFrontierModel(plan *GatewayPlan) string {
+	if plan == nil {
+		return ""
+	}
+	if plan.TierRequest != "" {
+		return plan.TierRequest
+	}
+	return plan.ChainRequest
+}
+
+// ReuseGatewayPlanAfterModelRelaid keeps the request's gateway plan across a
+// retry-loop re-entry that changed the body model. The retry loop re-runs the
+// whole route chain, which drops the gateway context keys but keeps the
+// "use_channel"/"_gateway_use_model" attempt records that carried the request
+// to the relaid model; the strategy pass rebuilds the same chain from them.
+// This re-applies the original chain, binding it to the relaid model and
+// recording that model as attempted so the chain continues after it instead
+// of being offered it again. No-op for non-chain plans.
+func ReuseGatewayPlanAfterModelRelaid(c *gin.Context, plan *GatewayPlan) bool {
+	if !IsModelChainRequest(plan) || plan.ReloadModel == "" {
+		return false
+	}
+	modelName := requestedModelFrom(c)
+	if modelName == "" || modelName == plan.ReloadModel {
+		return false
+	}
+	plan.ReloadModel = modelName
+	common.SetContextKey(c, constant.ContextKeyGatewayPlan, plan)
+	for _, cand := range plan.Candidates {
+		if cand != nil && cand.ActualModel == modelName {
+			if cand.ChannelId > 0 {
+				common.SetContextKey(c, constant.ContextKeyGatewayLockedChannelId, cand.ChannelId)
+			}
+			RecordUsedModel(c, cand)
+			break
+		}
+	}
+	return true
+}
+
+// modelNameListed reports whether modelName appears in the group's routing
+// (modelCapabilities entries) or in the configured model_name_mapping chains.
+func modelNameListed(cfg *GatewayYaml, group *StrategyGroup, modelName string) bool {
+	if group != nil && group.Routing != nil {
+		for _, models := range group.Routing.ModelCapabilities {
+			for _, m := range models {
+				if m == modelName {
+					return true
+				}
+			}
+		}
+	}
+	if cfg == nil {
+		return false
+	}
+	for _, entry := range cfg.ModelNameMapping {
+		pattern, replacement, ok := strings.Cut(entry, ":")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(pattern) == modelName || strings.TrimSpace(replacement) == modelName {
+			return true
+		}
+	}
+	return false
 }
 
 func pickGroupName(c *gin.Context) string {
@@ -323,6 +482,40 @@ func RewriteRequestBodyModel(c *gin.Context, actualModel string) {
 	rewriteRequestBodyModel(c, actualModel)
 }
 
+// resolveFailoverChannelId returns the id of the provider's channel that serves
+// the same actual model as the candidate, or 0 when the candidate's own
+// channel already serves it (or none exists). Provider channels are named
+// after the provider, so they are listed by name and resolved against the
+// model each one actually serves.
+func resolveFailoverChannelId(cand *Candidate, cfg *GatewayYaml) int {
+	if cand == nil || cand.ChannelId <= 0 || cand.ActualModel == "" {
+		return 0
+	}
+	p := cfg.Providers[cand.ProviderId]
+	if p == nil {
+		return 0
+	}
+	ids := make([]int, 0, len(p.Models))
+	for _, mg := range p.Models {
+		if mg == nil || !mg.Enabled {
+			continue
+		}
+		var ch model.Channel
+		if err := model.DB.Select("id").Where("name = ?", channelName(cand.ProviderId, mg.Name)).First(&ch).Error; err != nil {
+			continue
+		}
+		if ch.Id == cand.ChannelId {
+			return 0
+		}
+		ids = append(ids, ch.Id)
+	}
+	ch, ok := ResolveChainChannel(cand.ActualModel, ids)
+	if !ok {
+		return 0
+	}
+	return ch.Id
+}
+
 // tierConfigured reports whether the group's effective routing actually
 // declares tierName. A request naming a tier that is not configured (e.g.
 // "auto_max" with only auto_low defined) is not a tier request — it falls
@@ -389,14 +582,19 @@ func planHasChain(cands []*Candidate) bool {
 }
 
 // orderedDispatchModel returns the model the ordered list dispatches to — the
-// actual model of the first chain member, i.e. the resolved list head.
+// actual model of the chain head (GateRank 0), whatever provider serves it.
 func orderedDispatchModel(cands []*Candidate) string {
+	head := ""
+	headRank := 0
 	for _, cand := range cands {
-		if cand != nil && cand.OrderedChain {
-			return cand.ActualModel
+		if cand == nil || !cand.OrderedChain || cand.GateRank < 0 {
+			continue
+		}
+		if head == "" || cand.GateRank < headRank {
+			head, headRank = cand.ActualModel, cand.GateRank
 		}
 	}
-	return ""
+	return head
 }
 
 // stickyKey identifies a candidate for affinity-hit dedup: the same provider

@@ -172,3 +172,33 @@ func TestGatewayStrategyMiddleware_NonTierPlanUntouched(t *testing.T) {
 	require.NotEmpty(t, plan.Candidates)
 	assert.Equal(t, "p1", plan.Candidates[0].ProviderId)
 }
+
+// TestGatewayStrategyMiddleware_IdempotentPlan protects the double
+// registration of the strategy middleware (global plus relay route group): the
+// second pass sees the already-rewritten concrete model and must keep the
+// chain sized by the first pass, otherwise cross-model failover is lost.
+func TestGatewayStrategyMiddleware_IdempotentPlan(t *testing.T) {
+	setupDailyTierTestDB(t)
+	tierMiddlewareEnv(t)
+	tierMiddlewareConfig(t)
+	seedTierChannel(t, "tier-p1")
+	seedTierChannel(t, "tier-p2")
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	var plan *GatewayPlan
+	r.POST("/v1/chat/completions", GatewayStrategyMiddleware(), GatewayStrategyMiddleware(), func(c *gin.Context) {
+		plan = GetGatewayPlanFromContext(c)
+		c.Status(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"auto_high","messages":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotNil(t, plan)
+	assert.Equal(t, "auto_high", plan.TierRequest)
+	assert.Len(t, plan.Candidates, 2, "the second pass must not replace the tier chain")
+	assert.True(t, IsModelChainRequest(plan))
+}

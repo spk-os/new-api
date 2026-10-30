@@ -46,8 +46,8 @@ func TestBuildCandidates_AutoFreeHonorsListOrder(t *testing.T) {
 	require.Len(t, cands, 2)
 	assert.Equal(t, "qwen3.8-flash", cands[0].ActualModel, "列表第一条必须优先，即使其 provider order 更大")
 	assert.Equal(t, "hw_glm-5.3", cands[1].ActualModel)
-	assert.True(t, cands[0].OrderedChain, "派发模型是 failover 链头")
-	assert.False(t, cands[1].OrderedChain, "后备模型不进链头")
+	assert.True(t, cands[0].OrderedChain, "链头是链成员")
+	assert.True(t, cands[1].OrderedChain, "后备模型同样是链成员，链头失败后可被 failover 选中")
 	assert.Equal(t, 0, cands[0].GateRank)
 	assert.Equal(t, 1, cands[1].GateRank)
 }
@@ -90,13 +90,53 @@ func TestBuildCandidates_OrderedListTimeWindowHead(t *testing.T) {
 }
 
 func chainCand(providerId string, channelId int, model string, inChain bool) *Candidate {
+	rank := -1
+	if inChain {
+		rank = 0
+	}
 	return &Candidate{
 		ProviderId:   providerId,
 		ChannelId:    channelId,
 		ActualModel:  model,
-		GateRank:     -1,
+		GateRank:     rank,
 		OrderedChain: inChain,
 	}
+}
+
+// TestNextChainCandidate_FailsOverToListTail 保护链式 failover：链头失败后
+// 必须能切到列表后面的模型（跨 provider），且已尝试的身份不再派发。
+func TestNextChainCandidate_FailsOverToListTail(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	head := chainCand("deveco", 10, "qwen3.8-flash", true)
+	tail := chainCand("qoder", 11, "hw_glm-5.3", true)
+	tail.GateRank = 1
+	plan := &GatewayPlan{
+		ChainRequest: "qwen3.8-flash",
+		Candidates:   []*Candidate{head, tail},
+	}
+
+	RecordUsedModel(c, head)
+	got, ok := NextChainCandidate(c, plan, 10)
+	require.True(t, ok, "链头失败后必须切到链尾")
+	assert.Equal(t, "hw_glm-5.3", got.ActualModel)
+	assert.Equal(t, 11, got.ChannelId)
+
+	RecordUsedModel(c, got)
+	_, ok = NextChainCandidate(c, plan, 11)
+	assert.False(t, ok, "整条链尝试完毕后报告链耗尽")
+}
+
+// TestOrderedDispatchModel_PicksChainHead 保护链头识别：链头是 GateRank 0
+// 的成员，不依赖候选切片里谁排在第一位。
+func TestOrderedDispatchModel_PicksChainHead(t *testing.T) {
+	head := chainCand("deveco", 10, "qwen3.8-flash", true)
+	tail := chainCand("qoder", 11, "hw_glm-5.3", true)
+	tail.GateRank = 1
+	unlisted := chainCand("other", 12, "exact-model", false)
+
+	assert.Equal(t, "qwen3.8-flash", orderedDispatchModel([]*Candidate{unlisted, tail, head}))
+	assert.Equal(t, "", orderedDispatchModel([]*Candidate{unlisted}))
 }
 
 // TestNextChainCandidate_DedupesSameProviderModels 保护同 provider 多模型

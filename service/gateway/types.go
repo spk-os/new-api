@@ -353,11 +353,20 @@ type Candidate struct {
 	// model, tier request or no matching list).
 	GateRank int
 
-	// OrderedChain marks a candidate that is an explicit failover link of the
-	// request's ordered dispatch list (alias/capability list or mapping
-	// chain). Only candidates carrying the ordered-list dispatch model are
-	// members of the chain; models reached through tag fallback are not.
+	// OrderedChain marks a candidate that is a member of the request's
+	// ordered dispatch list (alias/capability list or mapping chain), the
+	// head included. The head is GateRank 0; the retry layer walks every
+	// member in GateRank order so a failed head falls over to the next
+	// listed model. Models reached through tag fallback are not members.
 	OrderedChain bool
+
+	// FailoverChannelId is the channel used when the candidate's own channel
+	// cannot serve the failover attempt: the group-level fallback of the
+	// candidate's provider (the provider's other groups that serve the same
+	// model), e.g. the free group's model served by the provider's paid
+	// channel. Filled by the strategy pass when the request ends up on the
+	// candidate; 0 = the candidate's own channel only.
+	FailoverChannelId int
 }
 
 // ChainKey identifies the candidate's provider+model pair. Models of one
@@ -391,6 +400,15 @@ type GatewayPlan struct {
 	// OrderedChain — tag-fallback candidates keep the pre-existing retry
 	// semantics.
 	ChainRequest string
+
+	// ReloadModel is the concrete body model this plan was last applied to
+	// (set by the strategy pass after each plan-level body rewrite), and
+	// ReloadOptions are the client options that pass parsed. Together they let
+	// the retry loop resume the chain when it re-enters the route chain with
+	// the body already relaid to another model (see
+	// ReuseGatewayPlanAfterModelRelaid).
+	ReloadModel   string
+	ReloadOptions *GatewayOptions
 }
 
 // AffinityBindingRecord is a stored affinity binding.
