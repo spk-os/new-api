@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/gin-gonic/gin"
 )
 
 // capabilityModels resolves the capability list for capName from the
@@ -37,8 +38,8 @@ func capabilityModels(p *EffectiveProfile, capName string) (entries []timeWindow
 
 // stampWindowRank sets WindowRank on candidates of an "auto" request whose
 // capability list carried time windows: 0 for the active window's model,
-// 1 for every other model of the list (bare fallback included). No-op for
-// lists without windows (all candidates stay at the init value).
+// 1 for every other candidate. No-op for lists without windows (all
+// candidates stay at the init value).
 func stampWindowRank(out []*Candidate, entries []timeWindowEntry, now time.Time) {
 	if len(entries) == 0 {
 		return
@@ -56,11 +57,137 @@ func stampWindowRank(out []*Candidate, entries []timeWindowEntry, now time.Time)
 	}
 }
 
+// orderedDispatchModels returns the model list an ordered dispatch request
+// (auto/auto-free/auto-<capability> capability list, or a model alias list
+// with more than one model) resolves to, or nil when the request has no
+// ordered list. Bare models listed by tag fallback are not reported here.
+func orderedDispatchModels(profile *EffectiveProfile, requestModel string) []string {
+	if profile == nil || profile.Routing == nil {
+		return nil
+	}
+	switch {
+	case requestModel == "" || requestModel == "auto":
+		if list := profile.Routing.ModelCapabilities["auto"]; len(list) > 0 {
+			return list
+		}
+	case requestModel == "auto-free":
+		if list := profile.Routing.ModelCapabilities["free"]; len(list) > 0 {
+			return list
+		}
+	case strings.HasPrefix(requestModel, "auto-"):
+		if list := profile.Routing.ModelCapabilities[strings.TrimPrefix(requestModel, "auto-")]; len(list) > 0 {
+			return list
+		}
+	default:
+		if list := aliasModels(profile.Routing.ModelAliases, requestModel); len(list) > 1 {
+			return list
+		}
+	}
+	return nil
+}
+
+// stampOrderedChain marks the candidates reachable through the ordered
+// dispatch list with their failover position: GateRank 0 for the model the
+// list currently selects (pickTimeWindowModel semantics), 1..n for the other
+// listed models by config position (-1 for models not on the list). GateRank
+// is stamped on every candidate of the dispatch model — an admin listing a
+// model means that model first, whatever provider serves it — which is what
+// puts the whole model ahead of the rest as the primary target. No-op when
+// there is no ordered list.
+func stampOrderedChain(out []*Candidate, list []string, now time.Time) {
+	if len(list) == 0 {
+		return
+	}
+	entries := make([]timeWindowEntry, 0, len(list))
+	for _, item := range list {
+		if e, err := parseTimeWindowEntry(item); err == nil {
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) == 0 {
+		return
+	}
+	dispatch := pickTimeWindowModel(entries, now)
+	rank := make(map[string]int, len(entries))
+	rank[dispatch] = 0
+	next := 1
+	for _, e := range entries {
+		if _, ok := rank[e.Model]; ok {
+			continue
+		}
+		rank[e.Model] = next
+		next++
+	}
+	for _, cand := range out {
+		if cand == nil {
+			continue
+		}
+		r, ok := rank[cand.ActualModel]
+		if !ok {
+			continue
+		}
+		cand.GateRank = r
+		cand.OrderedChain = cand.ActualModel == dispatch
+	}
+}
+
+// prependChainModel puts the list's dispatch model first when the provider
+// order had already selected an equivalent model outside the list (e.g. an
+// exact-match model on an earlier provider). This preserves the historical
+// "exact model beats list" behavior, but only as a fallback — the dispatch
+// model is tried first and the exact match remains in the chain behind it.
+func prependChainModel(out []*Candidate, list []string, now time.Time) []*Candidate {
+	if len(list) == 0 || len(out) == 0 {
+		return out
+	}
+	for _, cand := range out {
+		if cand != nil && cand.OrderedChain {
+			return out
+		}
+	}
+	entries := make([]timeWindowEntry, 0, len(list))
+	for _, item := range list {
+		if e, err := parseTimeWindowEntry(item); err == nil {
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) == 0 {
+		return out
+	}
+	dispatch := pickTimeWindowModel(entries, now)
+	for i, cand := range out {
+		if cand != nil && cand.ActualModel == dispatch {
+			reordered := make([]*Candidate, 0, len(out))
+			reordered = append(reordered, cand)
+			reordered = append(reordered, out[:i]...)
+			return append(reordered, out[i+1:]...)
+		}
+	}
+	return out
+}
+
+// mappingChainActive reports whether the request was rewritten by a
+// model_name_mapping replacement list (the mapping middleware recorded the
+// chain). The chain models carry no capability list — the mapped model is an
+// explicit admin intent — but their order is still a failover priority.
+func mappingChainActive(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.Get(mappingChainContextKey)
+	return ok
+}
+
 func BuildCandidates(profile *EffectiveProfile, requestModel string, opts *GatewayOptions) []*Candidate {
+	return buildCandidates(profile, requestModel, opts, nil)
+}
+
+func buildCandidates(profile *EffectiveProfile, requestModel string, opts *GatewayOptions, c *gin.Context) []*Candidate {
 	cfg := GetConfig()
 	if cfg == nil || cfg.Providers == nil {
 		return nil
 	}
+	now := timeWindowNowFunc()
 
 	pids := make([]string, 0, len(cfg.Providers))
 	for pid := range cfg.Providers {
@@ -117,12 +244,22 @@ func BuildCandidates(profile *EffectiveProfile, requestModel string, opts *Gatew
 		}
 	}
 
+	// Ordered dispatch lists (capability list or alias list): stamp the
+	// model's failover position so the list's config order wins over
+	// provider order, then keep the list's current model first.
+	list := orderedDispatchModels(profile, requestModel)
+	if mappingChainActive(c) {
+		list = mappingChainModels(c)
+	}
+	stampOrderedChain(out, list, now)
+	out = prependChainModel(out, list, now)
+
 	// "auto" requests whose capability list carries "[HH-HH]" time windows:
 	// stamp the per-candidate window rank so sortCandidates can put the
 	// active window's model ahead of provider order.
 	if requestModel == "auto" {
 		if entries, anyWindowed, configured := capabilityModels(profile, "auto"); anyWindowed && configured {
-			stampWindowRank(out, entries, timeWindowNowFunc())
+			stampWindowRank(out, entries, now)
 		}
 	}
 
@@ -140,8 +277,13 @@ func newCandidate(pid string, p *Provider, mg *ModelGroup, actualModel string) *
 		ModelGroup:   mg.Name,
 		ActualModel:  actualModel,
 		IsFree:       hasTag(mg, "free"),
+		GateRank:     -1,
 	}
 }
+
+// gateRankUnlisted sorts models that are reachable outside the ordered
+// dispatch list (exact name or tag fallback) behind every listed model.
+const gateRankUnlisted = 1 << 20
 
 // allowedTierNames is the closed set of tier virtual-model names. Tiers live
 // under routing.tiers; a name outside this set is rejected by validateTiers.
@@ -306,6 +448,24 @@ func sortCandidates(cs []*Candidate, p *EffectiveProfile, opts *GatewayOptions) 
 		if cs[i].TierIndex >= 0 && cs[j].TierIndex >= 0 && cs[i].TierIndex != cs[j].TierIndex && !tierCostFirst {
 			return cs[i].TierIndex < cs[j].TierIndex
 		}
+		// Ordered dispatch lists (alias / capability list): the list's config
+		// order is the admin's failover priority and outranks provider order.
+		// The list's current model (GateRank 0) and its other models (1..n)
+		// share the same rank whatever provider serves them; models absent
+		// from the list (-1) rank behind every listed one, which keeps the
+		// historical "exact model beats list" as a fallback only.
+		if cs[i].GateRank != cs[j].GateRank {
+			gi, gj := cs[i].GateRank, cs[j].GateRank
+			if gi < 0 {
+				gi = gateRankUnlisted
+			}
+			if gj < 0 {
+				gj = gateRankUnlisted
+			}
+			if gi != gj {
+				return gi < gj
+			}
+		}
 		// Time-windowed "auto" capability lists: the active window's model
 		// (WindowRank 0) ranks above the rest (1) but below tiers and the
 		// cost strategies — an admin declaring windows wants time-based
@@ -347,24 +507,40 @@ func aliasMatch(aliases map[string]interface{}, requested, actual string) bool {
 	if aliases == nil {
 		return false
 	}
+	if _, ok := aliases[requested]; !ok {
+		return false
+	}
+	return contains(aliasModels(aliases, requested), actual)
+}
+
+// aliasModels returns the alias list for requested in config order (the
+// failover priority), or nil when the alias is not configured.
+func aliasModels(aliases map[string]interface{}, requested string) []string {
+	if aliases == nil {
+		return nil
+	}
 	v, ok := aliases[requested]
 	if !ok {
-		return false
+		return nil
 	}
 	switch t := v.(type) {
 	case string:
-		return t == actual
+		if t == "" {
+			return nil
+		}
+		return []string{t}
 	case []string:
-		return contains(t, actual)
+		return t
 	case []interface{}:
+		out := make([]string, 0, len(t))
 		for _, e := range t {
-			if s, ok := e.(string); ok && s == actual {
-				return true
+			if s, ok := e.(string); ok && s != "" {
+				out = append(out, s)
 			}
 		}
-		return false
+		return out
 	default:
-		return false
+		return nil
 	}
 }
 

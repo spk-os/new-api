@@ -306,18 +306,21 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		quotaExhausted := gateway.IsQuotaExhaustedError(newAPIError.StatusCode, newAPIError.Error())
 		skipSwitchDelay = quotaExhausted
 
-		// Tier requests fail over across the tier's other models before the
-		// loop re-runs channel selection: the plan's candidate chain is the
-		// admin-ordered model pool, so the next untried candidate (channel
-		// differs from the failed one, provider not cooling down) is the
-		// intended failover target. Non-tier requests skip this entirely —
-		// zero change to the existing retry path.
-		if gateway.IsTierRequest(gwPlan) {
-			if next, ok := gateway.NextTierCandidate(c, gwPlan, channel.Id); ok {
+		// Tier requests and ordered-dispatch requests (auto/auto-free/
+		// auto-<capability> capability lists, model alias lists,
+		// model_name_mapping chains) fail over across the plan's other models
+		// before the loop re-runs channel selection: the plan's candidate
+		// chain is the admin-ordered model pool, so the next untried chain
+		// candidate (channel differs from the failed one, provider not
+		// cooling down) is the intended failover target. Every other request
+		// skips this entirely — zero change to the existing retry path.
+		if gateway.IsModelChainRequest(gwPlan) {
+			if next, ok := gateway.NextChainCandidate(c, gwPlan, channel.Id); ok {
 				nextCh, chErr := model.CacheGetChannel(next.ChannelId)
 				if chErr == nil && nextCh != nil && nextCh.Status == common.ChannelStatusEnabled {
-					logger.LogInfo(c, fmt.Sprintf("retry %d/%d: tier failover: model %s -> %s (channel #%d %s)",
+					logger.LogInfo(c, fmt.Sprintf("retry %d/%d: model failover: model %s -> %s (channel #%d %s)",
 						retryParam.GetRetry(), effectiveMaxRetries, relayInfo.OriginModelName, next.ActualModel, nextCh.Id, nextCh.Name))
+					gateway.RecordUsedModel(c, next)
 					gateway.RewriteRequestBodyModel(c, next.ActualModel)
 					common.SetContextKey(c, constant.ContextKeyGatewayLockedChannelId, nextCh.Id)
 					if setupErr := middleware.SetupContextForSelectedChannel(c, nextCh, next.ActualModel); setupErr == nil {

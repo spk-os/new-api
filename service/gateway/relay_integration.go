@@ -136,36 +136,54 @@ func ForceProviderCooldownForChannel(c *gin.Context, channelId int) {
 
 // IsTierRequest reports whether the request targeted a configured tier
 // virtual model (auto_low/auto_mid/auto_high/auto_max) — i.e. the plan was
-// built with TierRequest set. The relay retry loop uses this to enable
-// cross-model failover for tier requests only; every other request keeps
-// its pre-existing retry semantics.
+// built with TierRequest set.
 func IsTierRequest(plan *GatewayPlan) bool {
 	return plan != nil && plan.TierRequest != ""
 }
 
-// NextTierCandidate returns the plan's first tier candidate whose channel is
-// usable for failover: not the one that just failed, not one already tried
-// earlier in this request (tracked as channel IDs in the context's
-// use_channel list), and not in provider cooldown. Candidates whose channel
-// cannot be resolved (disabled or missing synced channel) are skipped.
-// Daily-tier circuit-broken providers are already absent from a
-// freshly-built plan; a candidate that only now hit its tier limit is still
-// offered — the request already started under that tier and the daily-tier
-// break is a scheduling, not a runtime, concern. The returned candidate is
-// the failover target for the retry loop; the loop rewrites the body model
-// and re-locks the channel. ok=false means the tier is exhausted and the
-// caller must fall back to the pre-existing same-model retry path (or give
-// up).
-func NextTierCandidate(c *gin.Context, plan *GatewayPlan, failedChannelId int) (*Candidate, bool) {
-	if plan == nil || !IsTierRequest(plan) {
+// IsModelChainRequest reports whether the plan is eligible for cross-model
+// failover: a tier request (all tier candidates) or an ordered-dispatch
+// request (only the candidates marked OrderedChain, i.e. models listed by
+// a capability/alias list or a model_name_mapping chain). Every other
+// request keeps its pre-existing retry semantics.
+func IsModelChainRequest(plan *GatewayPlan) bool {
+	return plan != nil && (plan.TierRequest != "" || plan.ChainRequest != "")
+}
+
+// NextChainCandidate returns the failover target for the retry loop: the
+// first plan candidate in list order whose channel is usable and whose
+// provider/model pair has not been tried in this request. Tier requests walk
+// every candidate; ordered-dispatch requests walk the chain members only
+// (tag-fallback models are left to the pre-existing retry path).
+//
+// A candidate is skipped when its channel is unknown (disabled or not synced),
+// when the provider is cooling down, or when the same provider+model identity
+// was already tried (several models of one provider share a channel, so the
+// channel id alone cannot distinguish them). In tier mode channels already
+// used in this request are skipped as well; ordered chains only dedupe by
+// provider+model so a provider's next model stays reachable.
+func NextChainCandidate(c *gin.Context, plan *GatewayPlan, failedChannelId int) (*Candidate, bool) {
+	if !IsModelChainRequest(plan) {
 		return nil, false
 	}
+	tierRequest := plan.TierRequest != ""
 	tried := triedTierChannelIds(c, failedChannelId)
+	triedModels := triedModelIdentities(c)
 	for _, cand := range plan.Candidates {
 		if cand == nil || cand.ChannelId <= 0 {
 			continue
 		}
-		if tried[cand.ChannelId] {
+		if !tierRequest && !cand.OrderedChain {
+			continue
+		}
+		// An already-tried model is always skipped. A tried channel is only
+		// a reason to skip in tier mode: several models of one provider share
+		// a channel, so in an ordered list the same channel must still be
+		// reachable with the next listed model.
+		if triedModels[cand.ChainKey()] {
+			continue
+		}
+		if tierRequest && tried[cand.ChannelId] {
 			continue
 		}
 		if IsProviderInCooldown(cand.ProviderId) {
@@ -176,10 +194,45 @@ func NextTierCandidate(c *gin.Context, plan *GatewayPlan, failedChannelId int) (
 	return nil, false
 }
 
+// triedModelIdentities builds the set of provider+model identities already
+// attempted in this request; the retry loop records each attempt.
+func triedModelIdentities(c *gin.Context) map[string]bool {
+	tried := make(map[string]bool, 4)
+	if c == nil {
+		return tried
+	}
+	for _, s := range c.GetStringSlice(useModelContextKey) {
+		tried[s] = true
+	}
+	return tried
+}
+
+// useModelContextKey is the context list of provider+model identities
+// attempted by the retry loop, the model-level counterpart of "use_channel".
+const useModelContextKey = "_gateway_use_model"
+
+// RecordUsedModel appends the candidate's provider+model identity to the
+// request's tried set. Called by the retry loop after each attempt starts.
+func RecordUsedModel(c *gin.Context, cand *Candidate) {
+	if c == nil || cand == nil {
+		return
+	}
+	c.Set(useModelContextKey, append(c.GetStringSlice(useModelContextKey), cand.ChainKey()))
+}
+
+// NextTierCandidate is the tier-only entry point kept for callers that
+// explicitly want the tier semantics.
+func NextTierCandidate(c *gin.Context, plan *GatewayPlan, failedChannelId int) (*Candidate, bool) {
+	if !IsTierRequest(plan) {
+		return nil, false
+	}
+	return NextChainCandidate(c, plan, failedChannelId)
+}
+
 // triedTierChannelIds builds the set of channels this request must not be
 // routed to again: the channel that just failed plus every channel already
 // attempted in the retry loop (the context's use_channel list). This keeps a
-// tier failover chain from ping-ponging back to a channel that already
+// model failover chain from ping-ponging back to a channel that already
 // failed for this request (A fails -> B -> B fails -> A again).
 func triedTierChannelIds(c *gin.Context, failedChannelId int) map[int]bool {
 	tried := make(map[int]bool, 4)

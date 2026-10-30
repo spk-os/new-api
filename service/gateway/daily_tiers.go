@@ -258,7 +258,8 @@ func dailyTierState(providerId string) (tierTokens []float64, tier int, enabled 
 
 // ApplyDailyTierScheduling reorders candidates by today's usage tier
 // (ascending, stable — candidates inside one tier keep the caller's
-// costFirst/order sequence) and drops circuit-broken candidates (tier
+// costFirst/order sequence) inside each ordered-list rank group (see
+// Candidate.GateRank) and drops circuit-broken candidates (tier
 // reached the highest configured tier). Returns the filtered list and
 // allBroken=true when the input was non-empty but every candidate is broken.
 // Sets Candidate.DailyTier for downstream consumers (session balancing).
@@ -294,9 +295,20 @@ func ApplyDailyTierScheduling(cands []*Candidate) ([]*Candidate, bool) {
 		return cands, false
 	}
 
+	// The daily tier outranks provider order inside one model, but it must
+	// never overtake a higher-priority model of an ordered dispatch list:
+	// candidates are grouped by their ordered-list rank (GateRank) and the
+	// tier sort runs inside each group only.
 	sorted := make([]*Candidate, len(cands))
 	copy(sorted, cands)
 	sort.SliceStable(sorted, func(i, j int) bool {
+		gi, gj := sorted[i].GateRank, sorted[j].GateRank
+		if (gi < 0) != (gj < 0) {
+			return gi < 0 // unlisted models stay behind every listed model
+		}
+		if gi != gj {
+			return gi < gj
+		}
 		return states[sorted[i].ProviderId].tier < states[sorted[j].ProviderId].tier
 	})
 	out := make([]*Candidate, 0, len(sorted))

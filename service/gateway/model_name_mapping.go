@@ -65,28 +65,70 @@ func matchPattern(pattern, model string) bool {
 
 // matchMapping returns rule replacement resolution for model, preserving
 // list order so operators can express precedence. Empty replacements are
-// treated as no-match.
-//
-// A replacement may be a comma-separated list of time-windowed entries
-// ("[01-08]hy4-preview,[09-23]step-5-preview"): the entry whose window
-// covers the current hour wins; without a hit, the first bare (windowless)
-// entry applies; when every entry is windowed and none matches, the first
-// entry applies (config order as priority). A plain single-model
-// replacement behaves exactly as before.
+// treated as no-match. The first matching rule wins and only its chain is
+// returned.
 func matchMapping(rules []string, model string) (replacement string, ok bool) {
+	chain, ok := matchMappingChain(rules, model)
+	if !ok || len(chain) == 0 {
+		return "", false
+	}
+	return chain[0], true
+}
+
+// matchMappingChain resolves the ordered failover chain of the rule matching
+// model. A replacement may be a comma-separated list of time-windowed entries
+// ("[01-08]hy4-preview,[09-23]step-5-preview"): the chain starts with the
+// entry whose window covers the current hour, else the first bare
+// (windowless) entry, else the first entry (config order as priority), and
+// continues with the remaining models in config order — the first model is
+// tried, the rest are the failover targets. Duplicate models are kept once.
+// A plain single-model replacement yields a one-element chain.
+func matchMappingChain(rules []string, model string) ([]string, bool) {
 	for _, rule := range rules {
 		pattern, repl := splitMappingRule(rule)
 		if pattern == "" || repl == "" {
 			continue
 		}
-		if matchPattern(pattern, model) {
-			if entries, err := parseTimeWindowEntries(repl); err == nil && len(entries) > 0 {
-				return pickTimeWindowModel(entries, timeWindowNowFunc()), true
-			}
-			return repl, true
+		if !matchPattern(pattern, model) {
+			continue
 		}
+		entries, err := parseTimeWindowEntries(repl)
+		if err != nil || len(entries) == 0 {
+			return []string{repl}, true
+		}
+		now := timeWindowNowFunc()
+		first := pickTimeWindowModel(entries, now)
+		chain := []string{first}
+		seen := map[string]bool{first: true}
+		for _, e := range entries {
+			if seen[e.Model] {
+				continue
+			}
+			seen[e.Model] = true
+			chain = append(chain, e.Model)
+		}
+		return chain, true
 	}
-	return "", false
+	return nil, false
+}
+
+// mappingChainContextKey stores the ordered replacement chain in the gin
+// context so the gateway strategy layer can expand a mapped request into a
+// failover chain. It is a request-scoped value, not a constant.ContextKey.
+const mappingChainContextKey = "_gateway_mapping_chain"
+
+// mappingChainModels returns the chain recorded by ModelNameMappingMiddleware
+// for this request, or nil.
+func mappingChainModels(c *gin.Context) []string {
+	if c == nil {
+		return nil
+	}
+	v, ok := c.Get(mappingChainContextKey)
+	if !ok {
+		return nil
+	}
+	chain, _ := v.([]string)
+	return chain
 }
 
 // ModelNameMappingMiddleware rewrites the request body `model` field per the
@@ -115,16 +157,22 @@ func ModelNameMappingMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		repl, ok := matchMapping(rules, model)
-		if !ok || repl == "" || repl == model {
+		chain, ok := matchMappingChain(rules, model)
+		if !ok || len(chain) == 0 || chain[0] == model {
 			c.Next()
 			return
+		}
+		// The remaining models of the chain are the failover targets when the
+		// first one fails; the gateway strategy layer turns them into an
+		// ordered candidate chain.
+		if len(chain) > 1 {
+			c.Set(mappingChainContextKey, chain)
 		}
 		// Preserve the client-supplied source for traceability before
 		// rewriting — downstream original_model will hold the mapped name.
 		common.SetContextKey(c, constant.ContextKeyModelMappedFrom, model)
-		common.SysLog(fmt.Sprintf("gateway: model_name_mapping %q -> %q", model, repl))
-		rewriteRequestBodyModel(c, repl)
+		common.SysLog(fmt.Sprintf("gateway: model_name_mapping %q -> %q", model, chain[0]))
+		rewriteRequestBodyModel(c, chain[0])
 		c.Next()
 	}
 }

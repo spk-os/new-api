@@ -340,6 +340,34 @@ type Candidate struct {
 	// WindowRank ahead of provider order but behind TierIndex and
 	// costFirst. -1 = not applicable (non-auto request or plain list).
 	WindowRank int
+
+	// GateRank is the model's priority position inside its ordered dispatch
+	// list (modelAliases list, modelCapabilities list for auto/auto-free/
+	// auto-<capability>): 0 = the model the list currently selects (the
+	// active time window's entry, else the first bare entry, else the first
+	// entry), then every other list model by its config position. Sorting
+	// puts GateRank right behind TierIndex and ahead of WindowRank/provider
+	// order, and daily-tier scheduling / session balancing never reorder
+	// candidates across different GateRank values — the list order is the
+	// admin's failover priority. -1 = the request has no ordered list (plain
+	// model, tier request or no matching list).
+	GateRank int
+
+	// OrderedChain marks a candidate that is an explicit failover link of the
+	// request's ordered dispatch list (alias/capability list or mapping
+	// chain). Only candidates carrying the ordered-list dispatch model are
+	// members of the chain; models reached through tag fallback are not.
+	OrderedChain bool
+}
+
+// ChainKey identifies the candidate's provider+model pair. Models of one
+// provider share a channel, so this identity (not the channel id) is what
+// tells two failover links of the same provider apart.
+func (c *Candidate) ChainKey() string {
+	if c == nil {
+		return ""
+	}
+	return c.ProviderId + "\x00" + c.ActualModel
 }
 
 // GatewayPlan holds the execution plan for a request.
@@ -355,6 +383,14 @@ type GatewayPlan struct {
 	// it to fail over across the tier's candidates (cross-model failover);
 	// non-tier plans keep the pre-existing retry semantics untouched.
 	TierRequest string
+
+	// ChainRequest is the dispatch model the request resolved to through an
+	// ordered list (capability list, alias list or model_name_mapping chain),
+	// "" when the request was not a chain dispatch. Like TierRequest it
+	// enables cross-model failover, but only across candidates marked
+	// OrderedChain — tag-fallback candidates keep the pre-existing retry
+	// semantics.
+	ChainRequest string
 }
 
 // AffinityBindingRecord is a stored affinity binding.

@@ -67,16 +67,21 @@ func SessionBalanceCandidates(cands []*Candidate, sessionId string) {
 		return
 	}
 
-	// Block boundary is the (daily tier, provider order) pair: daily tier
+	// Block boundary is the (daily tier, ordered-list rank, provider order)
+	// triple: daily tier
 	// scheduling sorts candidates by today's usage tier first (stable, so the
 	// order sequence inside a tier is preserved), and sessions must not be
 	// balanced across different tiers or orders. When tiers are off every
 	// candidate has DailyTier 0, which reduces to the historical
-	// same-order-only boundary.
+	// same-order-only boundary. The ordered-list rank keeps a dispatch
+	// list's model order intact — balancing must never promote a lower-ranked
+	// model ahead of the list's current one.
 	blockTier := cands[0].DailyTier
 	blockOrder := effectiveProviderOrder(cands[0].ProviderId, nil)
+	blockGate := cands[0].GateRank
 	blockEnd := 1
 	for blockEnd < len(cands) && cands[blockEnd].DailyTier == blockTier &&
+		cands[blockEnd].GateRank == blockGate &&
 		effectiveProviderOrder(cands[blockEnd].ProviderId, nil) == blockOrder {
 		blockEnd++
 	}

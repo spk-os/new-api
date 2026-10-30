@@ -77,7 +77,7 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 						// behind the sticky candidate so the retry layer can
 						// fail over across the tier's other models when the
 						// bound provider fails (cross-model failover).
-						appendTierFallbackCandidates(plan, prof, requestedModel)
+						appendTierFallbackCandidates(plan, prof, requestedModel, c)
 						stickyHit = true
 						if prof.Affinity.Binding != nil && prof.Affinity.Binding.ExtendOnAccess {
 							ttl := time.Duration(prof.Affinity.Binding.TTL) * time.Second
@@ -89,7 +89,7 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 			}
 		}
 		if plan == nil {
-			cands := BuildCandidates(prof, requestedModel, opts)
+			cands := buildCandidates(prof, requestedModel, opts, c)
 			// Daily token-tier scheduling: reorder by today's usage tier
 			// (outranks the static order) and drop circuit-broken providers.
 			// When every candidate is broken, short-circuit with 403 — the
@@ -108,6 +108,12 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 			if isTierName(requestedModel) && tierConfigured(prof, requestedModel) {
 				plan.TierRequest = requestedModel
 			}
+			// An ordered dispatch list (capability/alias list or mapping
+			// chain) makes the listed models a failover chain: when the first
+			// model fails the retry layer moves to the next listed model.
+			if plan.TierRequest == "" && planHasChain(cands) {
+				plan.ChainRequest = orderedDispatchModel(cands)
+			}
 		}
 
 		var picked *Candidate
@@ -125,6 +131,10 @@ func GatewayStrategyMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+
+		// Record the picked provider+model identity so the retry layer's
+		// chain failover never re-offers a model that was already attempted.
+		RecordUsedModel(c, picked)
 
 		common.SetContextKey(c, constant.ContextKeyGatewayPlan, plan)
 		common.SetContextKey(c, constant.ContextKeyGatewayLockedChannelId, picked.ChannelId)
@@ -330,18 +340,19 @@ func tierConfigured(prof *EffectiveProfile, tierName string) bool {
 // candidate not already covered by the sticky one (dedup by
 // provider+model+channel). The retry layer walks this chain on failure, so a
 // sticky hit on a tier request still has cross-model failover available.
-func appendTierFallbackCandidates(plan *GatewayPlan, prof *EffectiveProfile, requestedModel string) {
-	if plan == nil || !isTierName(requestedModel) || !tierConfigured(prof, requestedModel) {
+func appendTierFallbackCandidates(plan *GatewayPlan, prof *EffectiveProfile, requestedModel string, c *gin.Context) {
+	if plan == nil || len(plan.Candidates) == 0 {
 		return
 	}
-	if plan.TierRequest == "" {
+	tierReq := isTierName(requestedModel) && tierConfigured(prof, requestedModel)
+	if !tierReq && !planHasChain(plan.Candidates) {
+		return
+	}
+	if tierReq && plan.TierRequest == "" {
 		plan.TierRequest = requestedModel
 	}
-	if len(plan.Candidates) == 0 {
-		return
-	}
 	sticky := plan.Candidates[0]
-	extra := BuildCandidates(prof, requestedModel, nil)
+	extra := buildCandidates(prof, requestedModel, nil, c)
 	seen := make(map[string]bool, len(extra)+1)
 	seen[stickyKey(sticky)] = true
 	for _, cand := range extra {
@@ -355,6 +366,37 @@ func appendTierFallbackCandidates(plan *GatewayPlan, prof *EffectiveProfile, req
 		seen[k] = true
 		plan.Candidates = append(plan.Candidates, cand)
 	}
+	// The chain's own dispatch model follows the retry layer on failure.
+	if tierReq {
+		return
+	}
+	if planHasChain(plan.Candidates) {
+		if disp := orderedDispatchModel(plan.Candidates); disp != "" {
+			plan.ChainRequest = disp
+		}
+	}
+}
+
+// planHasChain reports whether any candidate of the plan belongs to an
+// ordered dispatch list (see Candidate.OrderedChain).
+func planHasChain(cands []*Candidate) bool {
+	for _, cand := range cands {
+		if cand != nil && cand.OrderedChain {
+			return true
+		}
+	}
+	return false
+}
+
+// orderedDispatchModel returns the model the ordered list dispatches to — the
+// actual model of the first chain member, i.e. the resolved list head.
+func orderedDispatchModel(cands []*Candidate) string {
+	for _, cand := range cands {
+		if cand != nil && cand.OrderedChain {
+			return cand.ActualModel
+		}
+	}
+	return ""
 }
 
 // stickyKey identifies a candidate for affinity-hit dedup: the same provider
