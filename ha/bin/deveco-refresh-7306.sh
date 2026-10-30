@@ -6,10 +6,12 @@
 #       deveco 渠道一致）：Windows 侧重新登录后换出 accessToken 回填渠道 key。
 #       accessToken 无绑定（约 24h 有效），jwtToken 被风控绑定登录环境（仅 Windows+node 可过
 #       jwToken/check），故经 ssh winbox 在 Windows 端换出。troubleshoot.md 问题 18。
-# 凭证目录：C:\Users\Administrator\.config\deveco（CLI 默认目录）——7306 是默认目录的当前登录，
-#       用户在 Windows 端重新登录 7306 账号即更新此处凭证（登录前请先退出其他华为账号）。
-#       ⚠ 该目录是"默认登录位"：若用户在 Windows 端登录了其他 deveco 账号，expectedUserId
-#       校验会拦下（ACCOUNT_MISMATCH exit 2），需重新登录 7306 恢复。
+# 凭证目录：C:\Users\Administrator\.deveco-7306（2026-10-29 从 CLI 默认目录快照）
+#       ⚠ 2026-10-29 事故：本脚本原先直接读 CLI 默认目录 .config\deveco（"默认登录位"），
+#       2026-10-28 用户登录 3633 账号覆盖默认目录 → 00:29/12:29 两轮 cron ACCOUNT_MISMATCH
+#       拒绝换 token → ch23 accessToken 24h 到期后 4016 invalid accessToken 静默失败 4 笔
+#       （上游把鉴权错误包在 HTTP 200 流里，网关全链路无感知，误计费 ¥321，troubleshoot 问题 26）。
+#       已迁移为独立快照目录（与 6506/9226/3633 一致），默认目录后续登录不再影响本渠道。
 # 依赖：root 免密 ssh winbox；winbox:Temp/deveco-get-access.js（与 ha/bin/deveco-get-access.js 同步，
 #       Windows Temp 目录可能被清理丢失，脚本自动检测并重新 scp）
 # 注意：
@@ -23,7 +25,7 @@ API="http://localhost:3500/api/channel/"
 CFG_API="http://localhost:3500/api/admin/gateway/config"
 LOCAL_SCRIPT="/work/spk-os/soft/basic/new-api/ha/bin/deveco-get-access.js"
 WIN_SCRIPT="C:/Users/Administrator/AppData/Local/Temp/deveco-get-access.js"
-WIN_CONFIG_DIR="C:/Users/Administrator/.config/deveco"
+WIN_CONFIG_DIR="C:/Users/Administrator/.deveco-7306"
 PROVIDER_NAME="DECode_7306"
 CHANNEL_ID=23
 EXPECTED_USER_ID="260086000075131897"
@@ -43,7 +45,7 @@ if [[ -z "$AT" || "$AT" == *ENOENT* || "$AT" == *"no such file"* || "$AT" == Nod
   exit 3
 fi
 if [[ "$AT" == ACCOUNT_MISMATCH* ]]; then
-  echo "[deveco-refresh-7306] $AT (默认目录已被其他账号登录覆盖，请在 Windows 端重新登录 7306 账号)" >&2
+  echo "[deveco-refresh-7306] $AT (快照目录已被其他账号覆盖，请在 Windows 端登录 7306 账号后重新快照到 .deveco-7306)" >&2
   exit 2
 fi
 if [[ ! "$AT" =~ ^DgEAA ]] || [[ ${#AT} -lt 100 ]]; then

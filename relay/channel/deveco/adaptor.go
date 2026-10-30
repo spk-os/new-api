@@ -78,6 +78,18 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 	return nil
 }
 
+// DoResponse 必须覆盖：deveco 上游把部分错误（accessToken 过期 4016、
+// ModelServiceRateLimit busy 403）包在 HTTP 200 响应体内返回而非用错误状态
+// 码。若照常透传，网关视为流式成功——重试/切换/熔断/告警全链路失效。先
+// 窥视首部，命中错误签名即转成 502 NewAPIError，否则原样交还（详见
+// instream_error.go 头注释）。
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+	if apiErr := peekDevecoInStreamError(c, resp); apiErr != nil {
+		return nil, apiErr
+	}
+	return a.Adaptor.DoResponse(c, resp, info)
+}
+
 func (a *Adaptor) GetModelList() []string {
 	return ModelList
 }
