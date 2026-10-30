@@ -181,6 +181,19 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
         'Default: https://www.workbuddy.cn (backup: https://copilot.tencent.com)',
     },
   },
+  62: {
+    id: 62,
+    name: CHANNEL_TYPES[62],
+    icon: 'openai',
+    defaultBaseUrl: 'http://192.168.56.1:3032/v1',
+    hints: {
+      key: 'Format: sk-... (static key issued by the BuddyS gateway)',
+      models:
+        'Synced from the upstream /v1/models on every gateway startup and channel save',
+      baseUrl:
+        'BuddyS gateway address, e.g. http://192.168.56.1:3032/v1 (a trailing /v1 is not duplicated)',
+    },
+  },
 }
 
 /**

@@ -106,6 +106,9 @@ func main() {
 		go controller.SyncWorkBuddyChannelModelsAtStartup()
 	}
 
+	// BuddyS 渠道启动时按上游 /models 对齐渠道模型。
+	go controller.SyncBuddySChannelModelsAtStartup()
+
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
 

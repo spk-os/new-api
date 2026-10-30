@@ -59,6 +59,7 @@ const (
 	ChannelTypeOpenCode       = 59
 	ChannelTypeDevEco         = 60
 	ChannelTypeWorkBuddy      = 61
+	ChannelTypeBuddyS         = 62
 	ChannelTypeDummy          // this one is only for count, do not add any channel after this
 
 )
@@ -126,6 +127,7 @@ var ChannelBaseURLs = []string{
 	"https://opencode.ai/zen",                   //59
 	"https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2", //60
 	"https://www.workbuddy.cn",                                 //61
+	"",                                                         //62
 }
 
 var ChannelTypeNames = map[int]string{
@@ -187,6 +189,7 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeOpenCode:       "OpenCode",
 	ChannelTypeDevEco:         "DevEco Code",
 	ChannelTypeWorkBuddy:      "WorkBuddy",
+	ChannelTypeBuddyS:         "BuddyS",
 }
 
 func GetChannelTypeName(channelType int) string {

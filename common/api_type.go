@@ -83,6 +83,8 @@ func ChannelType2APIType(channelType int) (int, bool) {
 		apiType = constant.APITypeDevEco
 	case constant.ChannelTypeWorkBuddy:
 		apiType = constant.APITypeWorkBuddy
+	case constant.ChannelTypeBuddyS:
+		apiType = constant.APITypeBuddyS
 	}
 	if apiType == -1 {
 		return constant.APITypeOpenAI, false

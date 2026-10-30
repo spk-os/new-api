@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
+	"github.com/QuantumNous/new-api/relay/channel/buddys"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
 	"github.com/QuantumNous/new-api/relay/channel/workbuddy"
@@ -378,6 +379,19 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		}
 		key = strings.TrimSpace(key)
 		models, err := workbuddy.FetchCatalogModels(context.Background(), key, baseURL)
+		if err != nil {
+			return nil, sanitizeFetchModelsError(err, key)
+		}
+		return normalizeModelNames(models), nil
+	}
+
+	if channel.Type == constant.ChannelTypeBuddyS {
+		key, _, apiErr := channel.GetNextEnabledKey()
+		if apiErr != nil {
+			return nil, fmt.Errorf("获取渠道密钥失败: %w", apiErr)
+		}
+		key = strings.TrimSpace(key)
+		models, err := buddys.FetchModels(context.Background(), key, baseURL, channel.GetSetting().Proxy)
 		if err != nil {
 			return nil, sanitizeFetchModelsError(err, key)
 		}
@@ -1159,6 +1173,125 @@ func SyncWorkBuddyChannelModelsAtStartup() {
 		}
 		common.SysLog(fmt.Sprintf("workbuddy startup model sync: channel_id=%d name=%s synced %d models", channel.Id, channel.Name, len(models)))
 		changed = true
+	}
+	if changed {
+		refreshChannelRuntimeCache()
+	}
+}
+
+// buddySExposedModels 按渠道配置的 model_mapping 把上游模型 id 列表转换成
+// 对外暴露的模型名。代码不内置任何模型映射，映射全部来自渠道的
+// model_mapping 配置（语义为"对外名 -> 上游 id"，见 relay/helper.ModelMappedHelper，
+// 支持链式映射）。上游 id 有映射源时对外只暴露映射源（上游内部 id 不泄漏给
+// 客户端），没有映射源时保持原样。映射源指向的上游 id 已下线、映射自环或成环
+// 时不暴露，保持整体覆盖语义。
+func buddySExposedModels(upstreamModels []string, modelMapping map[string]string) []string {
+	// 每个映射源解析到链尾（上游 id）；自环/成环视为无效配置，不暴露。
+	resolvedTarget := make(map[string]string, len(modelMapping))
+	for source := range modelMapping {
+		target := source
+		visited := map[string]bool{source: true}
+		cyclic := false
+		for {
+			next, ok := modelMapping[target]
+			if !ok || next == "" || next == target {
+				break
+			}
+			if visited[next] {
+				cyclic = true
+				break
+			}
+			visited[next] = true
+			target = next
+		}
+		if cyclic || target == source {
+			continue
+		}
+		resolvedTarget[source] = target
+	}
+
+	// 链中间节点只是内部转发，不对外暴露；只有映射链的链头才是对外名。
+	aliasesByTarget := make(map[string][]string, len(resolvedTarget))
+	for source, target := range resolvedTarget {
+		next, ok := modelMapping[source]
+		if !ok || next == source {
+			continue
+		}
+		if _, isIntermediate := resolvedTarget[next]; isIntermediate {
+			continue
+		}
+		aliasesByTarget[target] = append(aliasesByTarget[target], source)
+	}
+	for _, aliases := range aliasesByTarget {
+		// map 遍历无序，排序保证同步结果稳定可比对。
+		slices.Sort(aliases)
+	}
+
+	exposed := make([]string, 0, len(upstreamModels))
+	for _, upstreamModel := range upstreamModels {
+		if aliases, ok := aliasesByTarget[upstreamModel]; ok {
+			exposed = append(exposed, aliases...)
+			continue
+		}
+		exposed = append(exposed, upstreamModel)
+	}
+	return normalizeModelNames(exposed)
+}
+
+// SyncBuddySChannelModels 把渠道模型与 BuddyS 上游 /models 花名册对齐（整体
+// 覆盖，上游已下线的模型随之消失），并按渠道已配置的 model_mapping 保留对外
+// 模型名。error 仅用于启动同步记日志；服务启动与渠道保存都走这里。调用方负责
+// 刷新渠道运行时缓存。
+func SyncBuddySChannelModels(channel *model.Channel) (bool, error) {
+	upstreamModels, err := fetchChannelUpstreamModelIDs(channel)
+	if err != nil {
+		return false, fmt.Errorf("fetch upstream models: %w", err)
+	}
+	if len(upstreamModels) == 0 {
+		return false, fmt.Errorf("upstream returned no models")
+	}
+	models := buddySExposedModels(upstreamModels, normalizeChannelModelMapping(channel))
+	if len(models) == 0 {
+		return false, fmt.Errorf("upstream returned no models")
+	}
+	joined := strings.Join(models, ",")
+	if slices.Equal(normalizeModelNames(channel.GetModels()), models) {
+		return false, nil
+	}
+	channel.Models = joined
+	if err := model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("models", joined).Error; err != nil {
+		return false, fmt.Errorf("persist models: %w", err)
+	}
+	if err := channel.UpdateAbilities(nil); err != nil {
+		return false, fmt.Errorf("update abilities: %w", err)
+	}
+	return true, nil
+}
+
+// SyncBuddySChannelModelsAtStartup 在服务启动时对齐启用的 BuddyS 渠道模型。
+// 失败只记日志，不阻塞启动。
+func SyncBuddySChannelModelsAtStartup() {
+	var channels []*model.Channel
+	if err := model.DB.Select(channelUpstreamModelUpdateSelectFields).
+		Where("type = ? AND status = ?", constant.ChannelTypeBuddyS, common.ChannelStatusEnabled).
+		Find(&channels).Error; err != nil {
+		common.SysLog(fmt.Sprintf("buddys startup model sync: query channels failed: %v", err))
+		return
+	}
+	changed := false
+	for _, channel := range channels {
+		if channel == nil {
+			continue
+		}
+		synced, err := SyncBuddySChannelModels(channel)
+		if err != nil {
+			common.SysLog(fmt.Sprintf("buddys startup model sync: channel_id=%d name=%s %v", channel.Id, channel.Name, err))
+			continue
+		}
+		if synced {
+			common.SysLog(fmt.Sprintf("buddys startup model sync: channel_id=%d name=%s models=%s", channel.Id, channel.Name, channel.Models))
+			changed = true
+		}
 	}
 	if changed {
 		refreshChannelRuntimeCache()

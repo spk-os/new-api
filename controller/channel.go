@@ -698,6 +698,15 @@ func AddChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// BuddyS 渠道模型直接取自上游 /models，创建后立即对齐一次。
+	for i := range channels {
+		if channels[i].Type != constant.ChannelTypeBuddyS || channels[i].Status != common.ChannelStatusEnabled {
+			continue
+		}
+		if _, err := SyncBuddySChannelModels(&channels[i]); err != nil {
+			common.SysLog("buddys model sync (channel create " + channels[i].Name + "): " + err.Error())
+		}
+	}
 	// 渠道 → 网关 YAML 反向同步：新建的网关托管渠道回写 providers 条目，
 	// 避免下次 SaveConfig 时 YAML 覆盖/遗漏该渠道。失败只记日志不影响渠道创建。
 	for i := range channels {
@@ -1125,6 +1134,17 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
+	// BuddyS 渠道每次保存后按上游 /models 对齐模型（整体覆盖）。
+	if channel.Type == constant.ChannelTypeBuddyS {
+		if updated, err := model.GetChannelById(channel.Id, true); err == nil && updated != nil {
+			if synced, err := SyncBuddySChannelModels(updated); err != nil {
+				common.SysLog("buddys model sync (channel update " + updated.Name + "): " + err.Error())
+			} else if synced {
+				channel.Models = updated.Models
+				model.InitChannelCache()
+			}
+		}
+	}
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
 	}
