@@ -24,7 +24,28 @@ PROVIDER_NAME="DECode_9226"
 CHANNEL_ID=26
 EXPECTED_USER_ID=20086000973714746
 
-AT=$(ssh -o ConnectTimeout=15 -o BatchMode=yes winbox "node $WIN_SCRIPT $WIN_CONFIG_DIR $EXPECTED_USER_ID" 2>&1 | tail -1 || true)
+# 华为 jwToken/check 端点偶发连接超时（2026-10-31 6506 cron 曾因此被误报成
+# "尚未登录"）：网络类失败重试 3 次，仍失败按网络问题退出而非误报凭证丢失。
+# 注意须对 ssh 的完整输出分类——Node 报错堆栈末行是 "Node.js vX.Y.Z"，
+# tail -1 后不再含 UND_ERR_CONNECT_TIMEOUT 字样
+RAW=""
+NET_FAIL=0
+for i in 1 2 3; do
+  RAW=$(ssh -o ConnectTimeout=15 -o BatchMode=yes winbox "node $WIN_SCRIPT $WIN_CONFIG_DIR $EXPECTED_USER_ID" 2>&1 || true)
+  if [[ "$RAW" == *UND_ERR_CONNECT_TIMEOUT* || "$RAW" == *ETIMEDOUT* || "$RAW" == *ECONNRESET* || "$RAW" == *ECONNREFUSED* ]]; then
+    NET_FAIL=1
+    echo "[deveco-refresh-9226] check 端点网络超时（$i/3），10s 后重试…" >&2
+    sleep 10
+    continue
+  fi
+  NET_FAIL=0
+  break
+done
+if [[ $NET_FAIL == 1 ]]; then
+  echo "[deveco-refresh-9226] check 端点连续网络超时（UND_ERR_CONNECT_TIMEOUT 等），非凭证问题，下轮 cron 自动重试" >&2
+  exit 4
+fi
+AT=$(printf '%s\n' "$RAW" | tail -1)
 if [[ "$AT" == ACCOUNT_MISMATCH* ]]; then
   echo "[deveco-refresh-9226] $AT (token.enc 已被其他账号登录覆盖，请检查 Windows 端登录)" >&2
   exit 2
