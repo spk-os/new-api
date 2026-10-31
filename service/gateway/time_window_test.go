@@ -214,8 +214,8 @@ func TestMatchMapping_MultiWindowReplacement(t *testing.T) {
 
 	setHour(t, 16)
 	repl, ok = matchMapping(rules, "agent-reviewer")
-	require.True(t, ok)
-	assert.Equal(t, "hy4-preview", repl, "16 点全不命中应取配置顺序第一条")
+	require.False(t, ok, "16 点全不命中且无裸条目：链空，规则不匹配，不回落")
+	assert.Empty(t, repl)
 }
 
 func TestMatchMapping_TimeWindowReplacement(t *testing.T) {
@@ -369,10 +369,10 @@ func TestMatchCapabilityEntry(t *testing.T) {
 	assert.False(t, matchCapabilityEntry(list, "hy4-preview", timeWindowNowFunc()), "窗外窗口模型不匹配")
 	assert.True(t, matchCapabilityEntry(list, "hy3", timeWindowNowFunc()))
 
-	// 全带窗列表：非命中小时取配置顺序第一条
+	// 全带窗列表：窗内匹配，窗外不匹配（时间窗硬约束，不兜底）
 	allWindowed := []string{"[18-08][12-14]deepseek-v4.1-flash"}
 	setHour(t, 20)
 	assert.True(t, matchCapabilityEntry(allWindowed, "deepseek-v4.1-flash", timeWindowNowFunc()))
 	setHour(t, 16)
-	assert.True(t, matchCapabilityEntry(allWindowed, "deepseek-v4.1-flash", timeWindowNowFunc()), "全带窗不命中时取第一条")
+	assert.False(t, matchCapabilityEntry(allWindowed, "deepseek-v4.1-flash", timeWindowNowFunc()), "全带窗不命中时不得兜底匹配第一条")
 }

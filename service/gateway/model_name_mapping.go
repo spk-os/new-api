@@ -77,12 +77,21 @@ func matchMapping(rules []string, model string) (replacement string, ok bool) {
 
 // matchMappingChain resolves the ordered failover chain of the rule matching
 // model. A replacement may be a comma-separated list of time-windowed entries
-// ("[01-08]hy4-preview,[09-23]step-5-preview"): the chain starts with the
-// entry whose window covers the current hour, else the first bare
-// (windowless) entry, else the first entry (config order as priority), and
-// continues with the remaining models in config order — the first model is
-// tried, the rest are the failover targets. Duplicate models are kept once.
-// A plain single-model replacement yields a one-element chain.
+// ("[01-08]hy4-preview,[09-23]step-5-preview"). The time window is a hard
+// constraint on the whole chain, not just its head:
+//
+//   - the chain starts with the entry whose window covers the current hour;
+//   - the bare (windowless) entries follow in config order — they are the
+//     failover targets;
+//   - an entry whose window does not cover the current hour is excluded
+//     entirely (it serves its own hours and must never take load outside
+//     them);
+//   - when every entry is windowed and none matches, the chain is empty:
+//     the rule reports no match, the request is not rewritten, and it fails
+//     with no fallback.
+//
+// Duplicate models are kept once. A plain single-model replacement yields a
+// one-element chain.
 func matchMappingChain(rules []string, model string) ([]string, bool) {
 	for _, rule := range rules {
 		pattern, repl := splitMappingRule(rule)
@@ -96,16 +105,9 @@ func matchMappingChain(rules []string, model string) ([]string, bool) {
 		if err != nil || len(entries) == 0 {
 			return []string{repl}, true
 		}
-		now := timeWindowNowFunc()
-		first := pickTimeWindowModel(entries, now)
-		chain := []string{first}
-		seen := map[string]bool{first: true}
-		for _, e := range entries {
-			if seen[e.Model] {
-				continue
-			}
-			seen[e.Model] = true
-			chain = append(chain, e.Model)
+		chain := timeWindowChain(entries, timeWindowNowFunc())
+		if len(chain) == 0 {
+			return nil, false
 		}
 		return chain, true
 	}

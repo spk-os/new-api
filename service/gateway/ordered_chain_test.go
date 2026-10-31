@@ -187,7 +187,8 @@ func TestPlanForOrderedChainSetsChainRequest(t *testing.T) {
 }
 
 // TestMatchMappingChain_ListOrderAndWindow 保护 model_name_mapping 链：
-// 首个匹配规则展开为时间窗头 + 其余按配置顺序。
+// 首个匹配规则展开为时间窗头 + 裸条目按配置顺序；时间窗约束整条链
+// （带窗条目窗外不入链，全带窗不命中时链空、规则不匹配）。
 func TestMatchMappingChain_ListOrderAndWindow(t *testing.T) {
 	rules := []string{"auto-mini: [01-07]qwen3.8-flash,hw_glm-5.3"}
 
@@ -196,13 +197,13 @@ func TestMatchMappingChain_ListOrderAndWindow(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{"qwen3.8-flash", "hw_glm-5.3"}, chain)
 
+	// 窗外：带窗条目被排除，链 = 裸条目（hw_glm-5.3 是唯一裸条目）
 	setHour(t, 12)
 	chain, ok = matchMappingChain(rules, "auto-mini")
 	require.True(t, ok)
-	assert.Equal(t, []string{"hw_glm-5.3", "qwen3.8-flash"}, chain, "窗不命中且无裸条目时回落到首条（既有语义），链保持完整")
+	assert.Equal(t, []string{"hw_glm-5.3"}, chain, "窗外小时链只含裸条目，窗模型不入链")
 
 	// 窗命中优先于裸条目：窗模型领跑，裸条目作为后备。
-	rules = []string{"auto-mini: [01-07]qwen3.8-flash,hw_glm-5.3"}
 	setHour(t, 3)
 	chain, ok = matchMappingChain([]string{"auto-mini: [01-07]qwen3.8-flash,hw_glm-5.3"}, "auto-mini")
 	require.True(t, ok)
@@ -211,4 +212,10 @@ func TestMatchMappingChain_ListOrderAndWindow(t *testing.T) {
 	chain, ok = matchMappingChain([]string{"auto-mini: hw_glm-5.3"}, "auto-mini")
 	require.True(t, ok)
 	assert.Equal(t, []string{"hw_glm-5.3"}, chain)
+
+	// 全带窗不命中：链空 → 规则不匹配（请求不改写、不回落）
+	setHour(t, 12)
+	chain, ok = matchMappingChain([]string{"auto-mini: [01-07]qwen3.8-flash"}, "auto-mini")
+	require.False(t, ok, "全带窗不命中时不得产生链")
+	assert.Empty(t, chain)
 }

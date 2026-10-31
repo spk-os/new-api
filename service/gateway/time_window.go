@@ -150,3 +150,47 @@ func pickTimeWindowModel(entries []timeWindowEntry, now time.Time) string {
 	}
 	return entries[0].Model
 }
+
+// timeWindowChain 严格按时间构造 failover 链（管理员契约：时间窗约束整条
+// 链，不只链首）：
+//  1. 链首 = 当前时刻命中的窗条目（配置顺序第一条命中者）；
+//  2. 其后 = 裸条目，按配置顺序（failover 目标）；
+//  3. 带窗但当前不命中的条目被完全排除——它们有自己的服务时段，窗外
+//     不得承接负载；
+//  4. 全部带窗且均不命中 → 返回 nil（链空），调用方按"链上无可用模型"
+//     处理，请求直接失败，不回落任何模型。
+//
+// 去重保序（首个出现的位置为准）。裸列表（无任何窗口）返回全部条目，
+// 行为与配置顺序一致。
+func timeWindowChain(entries []timeWindowEntry, now time.Time) []string {
+	var chain []string
+	seen := map[string]bool{}
+	add := func(model string) {
+		if model == "" || seen[model] {
+			return
+		}
+		seen[model] = true
+		chain = append(chain, model)
+	}
+	for _, e := range entries {
+		if e.hasWindow() && e.rank(now) == 0 {
+			add(e.Model)
+		}
+	}
+	for _, e := range entries {
+		if !e.hasWindow() {
+			add(e.Model)
+		}
+	}
+	return chain
+}
+
+// timeWindowChainActive 报告条目 m 在 now 时刻是否承接负载：裸条目始终
+// 可用；带窗条目仅在其任一窗口命中当前小时时可用。带窗条目窗外一律
+// 返回 false —— 时间窗是硬约束，不参与兜底。
+func timeWindowEntryActive(e timeWindowEntry, now time.Time) bool {
+	if !e.hasWindow() {
+		return true
+	}
+	return e.rank(now) == 0
+}

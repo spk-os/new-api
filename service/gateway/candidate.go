@@ -371,10 +371,12 @@ func tierCandidateModel(p *EffectiveProfile, tierName, m string) (int, bool) {
 
 // matchCapabilityEntry reports whether model m is reachable through the
 // modelCapabilities list at now. The list may mix plain names and
-// "[HH-HH]model" time-windowed entries; the model selected for the current
-// moment (active window's model, else first bare entry, else first entry —
-// pickTimeWindowModel's semantics) matches, plus plain names always match
-// so non-windowed lists keep their historical behavior.
+// "[HH-HH]model" time-windowed entries. The time window is a hard constraint
+// on the whole list: a plain name always matches (non-windowed lists keep
+// their historical behavior), while a windowed entry matches only inside its
+// window — an out-of-window windowed model never takes load, not even as a
+// fallback. A list whose windowed entries all miss the current hour yields no
+// match at all.
 func matchCapabilityEntry(list []string, m string, now time.Time) bool {
 	entries := make([]timeWindowEntry, 0, len(list))
 	anyWindowed := false
@@ -394,9 +396,14 @@ func matchCapabilityEntry(list []string, m string, now time.Time) bool {
 	if !anyWindowed {
 		return false
 	}
-	// Windowed list: the time-selected model is reachable; other windowed
-	// entries are held for their own windows.
-	return pickTimeWindowModel(entries, now) == m
+	// The chain the list resolves to at this moment (active window's entries
+	// plus bare entries) is the set of models that may take load now.
+	for _, e := range entries {
+		if e.hasWindow() && timeWindowEntryActive(e, now) && e.Model == m {
+			return true
+		}
+	}
+	return false
 }
 
 func matchModel(m string, mg *ModelGroup, req string, p *EffectiveProfile) bool {
