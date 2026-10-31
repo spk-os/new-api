@@ -98,7 +98,17 @@ export function ChannelsTable() {
   const isMobile = useMediaQuery('(max-width: 640px)')
 
   // Table state
-  const [sorting, setSorting] = useState<SortingState>([])
+  // Default to sorting by channel name ascending, unless the user's
+  // "Sort by ID" preference takes over.
+  const [sorting, setSorting] = useState<SortingState>(() =>
+    idSort ? [] : [{ id: 'name', desc: false }]
+  )
+
+  // Keep column sorting in sync with the ID-sort toggle: enabling it hands
+  // ordering back to the backend, disabling restores the name-asc default.
+  useEffect(() => {
+    setSorting(idSort ? [] : [{ id: 'name', desc: false }])
+  }, [idSort])
 
   // URL state management
   const {
