@@ -103,16 +103,17 @@ describe('yaml-sections upsert', () => {
       'alarm:\n  one-req-tokens: 200000\n'
     )
     const keys = next.map((s) => s.key)
+    // alarm ranks after model_name_mapping/providers/cost in KNOWN_KEYS,
+    // so it is appended at the end of the existing sections.
     assert.deepEqual(keys, [
       'llm_gateway',
       'providers',
       'cost',
-      'alarm',
       'model_name_mapping',
+      'alarm',
     ])
-    // alarm sits between cost and model_name_mapping
-    assert.equal(next[3].key, 'alarm')
-    assert.equal(next[3].text, 'alarm:\n  one-req-tokens: 200000\n')
+    assert.equal(next[4].key, 'alarm')
+    assert.equal(next[4].text, 'alarm:\n  one-req-tokens: 200000\n')
   })
 
   test('replaces text of an existing key without reordering', () => {
@@ -144,16 +145,18 @@ describe('yaml-sections upsert', () => {
 })
 
 describe('yaml-sections tabs', () => {
+  // model_name_mapping follows llm_gateway in KNOWN_KEYS so its tab sits
+  // right after "Routing & Groups".
   test('tabDefs lists all known keys always, plus Full at the end', () => {
     const tabs = tabDefs(splitYaml(NO_ALARM))
     assert.deepEqual(
       tabs.map((t) => t.value),
       [
         'llm_gateway',
+        'model_name_mapping',
         'providers',
         'cost',
         'alarm',
-        'model_name_mapping',
         '__full__',
       ]
     )
@@ -168,10 +171,10 @@ describe('yaml-sections tabs', () => {
       tabs.map((t) => t.value),
       [
         'llm_gateway',
+        'model_name_mapping',
         'providers',
         'cost',
         'alarm',
-        'model_name_mapping',
         '__other__',
         '__full__',
       ]

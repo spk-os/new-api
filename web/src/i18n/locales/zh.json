@@ -5287,7 +5287,9 @@
     "Candidate Chain": "候选链",
     "candidates": "个候选",
     "Affinity hit": "亲和命中",
-    "Strategy": "策略"
+    "Strategy": "策略",
+    "Gateway Config Guide": "网关配置指南",
+    "Guide copied to clipboard": "指南已复制到剪贴板"
   },
   "Retry Attempts": "重试信息",
   "Attempt {{index}}": "尝试 {{index}}",

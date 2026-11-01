@@ -20,6 +20,7 @@ import Editor from '@monaco-editor/react'
 import {
   AlertTriangle,
   Check,
+  CircleHelp,
   Loader2,
   Maximize2,
   Minimize2,
@@ -46,6 +47,7 @@ import {
   syncGatewayChannels,
   previewGatewayRoute,
 } from './api'
+import { GatewayGuideDialog } from './guide-dialog'
 import type {
   GatewayApplyResult,
   GatewaySyncResult,
@@ -85,7 +87,9 @@ export function GatewayConfigSettings() {
   const [sections, setSections] = useState<Section[]>([])
   const [originalYaml, setOriginalYaml] = useState('')
   const [activeTab, setActiveTab] = useState('llm_gateway')
-  const [fullscreen, setFullscreen] = useState(false)
+  // 默认全屏进入：非全屏下编辑器可用高度太小，全屏是主用形态。
+  const [fullscreen, setFullscreen] = useState(true)
+  const [guideOpen, setGuideOpen] = useState(false)
   const [toggles, setToggles] = useState<ToggleState>({
     routingEnabled: false,
     affinityEnabled: true,
@@ -135,15 +139,15 @@ export function GatewayConfigSettings() {
     loadConfig()
   }, [loadConfig])
 
-  // ESC exits the fullscreen overlay.
+  // ESC exits the fullscreen overlay (guide reader handles its own ESC).
   useEffect(() => {
-    if (!fullscreen) return
+    if (!fullscreen || guideOpen) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setFullscreen(false)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [fullscreen])
+  }, [fullscreen, guideOpen])
 
   const handleEditorMount = (editor: unknown) => {
     editorRef.current = editor
@@ -651,20 +655,32 @@ export function GatewayConfigSettings() {
         <div className='bg-background fixed inset-0 z-50 flex flex-col p-4'>
           <div className='mb-3 flex items-center justify-between'>
             <h2 className='text-lg font-semibold'>{t('YAML Configuration')}</h2>
-            <Button
-              variant='ghost'
-              size='sm'
-              onClick={() => setFullscreen(false)}
-              title={t('Exit fullscreen')}
-            >
-              <Minimize2 className='size-4' />
-              {t('Exit fullscreen')}
-            </Button>
+            <div className='flex items-center gap-2'>
+              <Button
+                variant='ghost'
+                size='sm'
+                onClick={() => setGuideOpen(true)}
+                title={t('Gateway Config Guide')}
+              >
+                <CircleHelp className='size-4' />
+                {t('Gateway Config Guide')}
+              </Button>
+              <Button
+                variant='ghost'
+                size='sm'
+                onClick={() => setFullscreen(false)}
+                title={t('Exit fullscreen')}
+              >
+                <Minimize2 className='size-4' />
+                {t('Exit fullscreen')}
+              </Button>
+            </div>
           </div>
           {tabsBar}
           <div className='mt-3'>{actionsRow}</div>
         </div>
       )}
+      <GatewayGuideDialog open={guideOpen} onOpenChange={setGuideOpen} />
     </div>
   )
 }

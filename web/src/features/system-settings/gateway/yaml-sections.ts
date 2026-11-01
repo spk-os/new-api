@@ -34,12 +34,14 @@ export type TabDef = {
 }
 
 // Canonical top-level key order, matching service/gateway/types.go GatewayYaml.
+// model_name_mapping sits right after llm_gateway so its tab follows
+// "Routing & Groups"; the YAML insertion order follows this list too.
 export const KNOWN_KEYS = [
   'llm_gateway',
+  'model_name_mapping',
   'providers',
   'cost',
   'alarm',
-  'model_name_mapping',
 ] as const
 
 const TAB_LABELS: Record<string, string> = {
