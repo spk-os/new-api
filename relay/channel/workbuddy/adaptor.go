@@ -155,6 +155,12 @@ func (a *Adaptor) applyChatRules(request *dto.GeneralOpenAIRequest) *dto.General
 			sanitizeClaudeCodeSystem(&request.Messages[i])
 		}
 	}
+	// 上游 stop 仅接受 []string 形态：单个字符串会因反序列化失败被拒
+	// （400 code 11101）。Claude→OpenAI 通用转换会把单元素 stop_sequences
+	// 降级为纯字符串（to_oai_chat_req.go），在此统一转回数组。
+	if s, ok := request.Stop.(string); ok {
+		request.Stop = []string{s}
+	}
 	// tool_choice 仅接受字符串形态：{type,function:{name}} 对象取函数名，
 	// 其余对象/非法形态直接移除
 	switch tc := request.ToolChoice.(type) {

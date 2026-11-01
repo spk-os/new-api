@@ -74,6 +74,23 @@ func TestApplyChatRules(t *testing.T) {
 			assert.Empty(t, out.ReasoningEffort, "白名单外 %s 应移除", effort)
 		}
 	})
+
+	t.Run("stop 字符串转数组", func(t *testing.T) {
+		// 单元素 stop_sequences 经 Claude→OpenAI 转换降级为纯字符串，上游
+		// 只收 []string（400 code 11101），须转回数组
+		req := &dto.GeneralOpenAIRequest{Stop: "</block>"}
+		out := a.applyChatRules(req)
+		assert.Equal(t, []string{"</block>"}, out.Stop)
+	})
+
+	t.Run("stop 数组与空值保留", func(t *testing.T) {
+		arr := []string{"</block>", "\n\n"}
+		req := &dto.GeneralOpenAIRequest{Stop: arr}
+		assert.Equal(t, arr, a.applyChatRules(req).Stop)
+
+		req = &dto.GeneralOpenAIRequest{}
+		assert.Nil(t, a.applyChatRules(req).Stop)
+	})
 }
 
 func TestApplyChatRulesClaudeCodeSystemFingerprint(t *testing.T) {
