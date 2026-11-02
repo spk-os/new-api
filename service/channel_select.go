@@ -192,12 +192,16 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			fallbackChannel := model.CacheGetAnyChannelForModel(g, param.ModelName)
 			if fallbackChannel != nil {
 				// Only re-enable if the channel was auto-disabled; enabled
-				// channels just need their cooldown cleared so they can be
-				// retried on the same model.
+				// channels are returned as-is. The channel's cooldown state is
+				// deliberately NOT cleared here: 429 means the upstream is
+				// rate-limiting, and wiping the failure count every retry made
+				// the cooldown a no-op (a single-channel model hammered the
+				// upstream in a rapid-fire loop). Retrying through a cooling
+				// channel is fine as a last resort — it just must not reset
+				// the breaker bookkeeping.
 				if fallbackChannel.Status != common.ChannelStatusEnabled {
 					model.UpdateChannelStatus(fallbackChannel.Id, "", common.ChannelStatusEnabled, "auto-recovered: last-resort fallback")
 				}
-				ClearChannelCooldown(fallbackChannel.Id)
 				common.SysLog(fmt.Sprintf("渠道 #%d 最后手段恢复：分组 %s 模型 %s 无可用渠道，重试已用渠道", fallbackChannel.Id, g, param.ModelName))
 				channel = fallbackChannel
 				selectGroup = g

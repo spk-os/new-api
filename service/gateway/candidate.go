@@ -232,9 +232,13 @@ func buildCandidates(profile *EffectiveProfile, requestModel string, opts *Gatew
 		if p == nil || !p.Enabled {
 			continue
 		}
-		if IsProviderInCooldown(pid) {
-			continue
-		}
+		// A provider in cooldown stays in the candidate set: excluding it
+		// here emptied the whole set exactly when every provider was
+		// rate-limited, and BuildGatewayPlan then returned no plan — the
+		// request fell to the native zero-backoff retry path and hammered
+		// the upstream that had just returned 429. The cooldown now only
+		// demotes a provider's candidates in the sort (sortCandidates via
+		// BuildGatewayPlan's pick) — it never removes the last option.
 		if opts != nil && len(opts.PreferProviders) > 0 && !contains(opts.PreferProviders, pid) {
 			continue
 		}

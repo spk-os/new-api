@@ -161,7 +161,10 @@ func RecordChannelSuccess(channelId int) {
 }
 
 // ClearChannelCooldown removes all failure and cooldown state for a channel.
-// Used when a channel is auto-recovered as a last-resort fallback.
+// No production caller: the last-resort fallback (CacheGetRandomSatisfiedChannel)
+// used to clear a retried channel's cooldown, which reset the 429 breaker
+// bookkeeping on every retry and made the cooldown a no-op on single-channel
+// models. Kept exported for tests and any future admin tooling.
 func ClearChannelCooldown(channelId int) {
 	if channelId <= 0 {
 		return

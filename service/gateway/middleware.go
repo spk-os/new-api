@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -207,7 +208,6 @@ func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupN
 		}
 	}
 
-	var picked *Candidate
 	// Bind every candidate to its own channel up front: chain failover picks
 	// a later candidate directly, and may even pick one that shares the
 	// picked channel (another model of the same provider), so the picked
@@ -217,12 +217,18 @@ func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupN
 			cand.ChannelId = id
 		}
 	}
-	for _, cand := range plan.Candidates {
-		if IsProviderInCooldown(cand.ProviderId) || cand.ChannelId <= 0 {
-			continue
-		}
-		picked = cand
-		break
+	// Pick the first candidate on a healthy provider; when every provider is
+	// cooling down keep the first channel-bound candidate anyway. Returning
+	// no plan here would drop the request to the native RetryTimes path with
+	// zero backoff — a rapid-fire burst on an upstream that just rate-limited
+	// us (429 means "retry later"), the exact moment the plan's configured
+	// maxRetries/backoffIntervals/switchDelay are needed most. A cooling
+	// provider still serves — through the plan's retry budget, not around it.
+	picked, fallback := pickPlanCandidate(plan.Candidates)
+	if picked == nil && fallback != nil {
+		picked = fallback
+		common.SysLog(fmt.Sprintf("gateway: all providers in cooldown, planning %s via provider %s with configured backoff",
+			fallback.ActualModel, fallback.ProviderId))
 	}
 	if picked == nil {
 		return nil, nil, false
@@ -235,6 +241,28 @@ func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupN
 	// failover never re-offers a model that was already attempted.
 	RecordUsedModel(c, picked)
 	return plan, picked, true
+}
+
+// pickPlanCandidate picks the plan's serving candidate: the first candidate
+// whose provider is not cooling down and whose channel is bound. The second
+// return value is the fallback — the first channel-bound candidate whatever
+// its provider's cooldown state — used by BuildGatewayPlan when every
+// provider is cooling down so the request keeps the plan (and its configured
+// retry/backoff) instead of dropping to the zero-backoff native path.
+func pickPlanCandidate(cands []*Candidate) (picked, fallback *Candidate) {
+	for _, cand := range cands {
+		if cand == nil || cand.ChannelId <= 0 {
+			continue
+		}
+		if fallback == nil {
+			fallback = cand
+		}
+		if IsProviderInCooldown(cand.ProviderId) {
+			continue
+		}
+		return cand, fallback
+	}
+	return nil, fallback
 }
 
 // isVirtualModelName reports whether model is a gateway virtual model ("auto",
