@@ -132,6 +132,70 @@ func TestGetFlowQuotaDataUsesQuotaDataRoleSpecificDimensions(t *testing.T) {
 	require.Equal(t, 175, selfRows[0].Quota)
 }
 
+func TestGetQuotaModelsByChannelFiltersAndAggregatesByModel(t *testing.T) {
+	truncateTables(t)
+	seedFlowLookupData(t)
+
+	// 同一时间点、同一模型但分属不同渠道：按 渠道+模型+时间 分组时仍各自成行
+	seedFlowQuotaData(t, QuotaData{
+		UserID: 1, Username: "alice", ModelName: "gpt-a", ChannelID: 1,
+		CreatedAt: 1000, Count: 2, Quota: 100, TokenUsed: 40,
+		PromptTokens: 25, CompletionTokens: 15,
+	})
+	seedFlowQuotaData(t, QuotaData{
+		UserID: 1, Username: "alice", ModelName: "gpt-b", ChannelID: 1,
+		CreatedAt: 1000, Count: 1, Quota: 10, TokenUsed: 20,
+	})
+	seedFlowQuotaData(t, QuotaData{
+		UserID: 1, Username: "alice", ModelName: "gpt-a", ChannelID: 2,
+		CreatedAt: 1000, Count: 1, Quota: 50, TokenUsed: 30,
+	})
+	// channel_id=0 的历史行：指定渠道时排除，全部渠道口径时保留
+	seedFlowQuotaData(t, QuotaData{
+		UserID: 1, Username: "alice", ModelName: "gpt-a", CreatedAt: 1200,
+		Count: 1, Quota: 5, TokenUsed: 10,
+	})
+
+	// 指定渠道：只返回该渠道、按模型分组的两行，不含 channel2 与 channel_id=0
+	rows, err := GetQuotaModelsByChannel(900, 2000, 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	byModel := map[string]*ChannelQuotaData{}
+	for _, row := range rows {
+		require.Equal(t, 1, row.ChannelID)
+		byModel[row.ModelName] = row
+	}
+	require.Equal(t, "east", byModel["gpt-a"].ChannelName)
+	require.Equal(t, 2, byModel["gpt-a"].Count)
+	require.Equal(t, 40, byModel["gpt-a"].TokenUsed)
+	require.Equal(t, 100, byModel["gpt-a"].Quota)
+	require.Equal(t, 25, byModel["gpt-a"].PromptTokens)
+	require.Equal(t, 1, byModel["gpt-b"].Count)
+
+	// 全部渠道（channelId=0）：4 行；同名同时间的 gpt-a 因分属 ch1/ch2 仍不合并，
+	// channel_id=0 的历史行保留且 ChannelName 为空
+	allRows, err := GetQuotaModelsByChannel(900, 2000, 0)
+	require.NoError(t, err)
+	require.Len(t, allRows, 4)
+	gptATokens := 0
+	gptAChannels := map[int]int{}
+	var historicalRow *ChannelQuotaData
+	for _, row := range allRows {
+		if row.ModelName != "gpt-a" {
+			continue
+		}
+		gptATokens += row.TokenUsed
+		gptAChannels[row.ChannelID] = row.TokenUsed
+		if row.ChannelID == 0 {
+			historicalRow = row
+		}
+	}
+	require.Equal(t, 80, gptATokens)
+	require.Equal(t, map[int]int{1: 40, 2: 30, 0: 10}, gptAChannels)
+	require.NotNil(t, historicalRow)
+	require.Empty(t, historicalRow.ChannelName)
+}
+
 func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 	truncateTables(t)
 	CacheQuotaDataLock.Lock()

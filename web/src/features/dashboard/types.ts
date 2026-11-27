@@ -39,6 +39,7 @@ export interface QuotaDataItem {
 export interface ChannelQuotaDataItem {
   channel_id?: number
   channel_name?: string
+  model_name?: string
   created_at: number
   token_used?: number
   count?: number

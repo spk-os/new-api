@@ -88,7 +88,18 @@ func GetUserQuotaDates(c *gin.Context) {
 func GetQuotaDatesByChannel(c *gin.Context) {
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	dates, err := model.GetQuotaDataGroupByChannel(startTimestamp, endTimestamp)
+	channelId, _ := strconv.Atoi(c.Query("channel_id"))
+	var (
+		dates []*model.ChannelQuotaData
+		err   error
+	)
+	if channelId > 0 {
+		// 指定渠道时按模型聚合，供 Token 用量排名的渠道过滤使用
+		dates, err = model.GetQuotaModelsByChannel(startTimestamp, endTimestamp, channelId)
+	} else {
+		// 未指定渠道时保持渠道聚合口径（渠道用量排名）
+		dates, err = model.GetQuotaDataGroupByChannel(startTimestamp, endTimestamp)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

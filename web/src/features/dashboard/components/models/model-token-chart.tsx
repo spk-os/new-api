@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { VChart } from '@visactor/react-vchart'
 import { Hash } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { useThemeCustomization } from '@/context/theme-customization-provider'
@@ -39,6 +39,9 @@ interface ModelTokenChartProps {
   loading?: boolean
   timeGranularity?: TimeGranularity
   titleKey?: string
+  // Rendered at the right end of the header row (e.g. the admin channel
+  // filter on the model ranking); channel ranking reuses this chart without it.
+  headerActions?: ReactNode
 }
 
 export function ModelTokenChart(props: ModelTokenChartProps) {
@@ -123,6 +126,9 @@ export function ModelTokenChart(props: ModelTokenChartProps) {
         <span className='text-muted-foreground text-xs'>
           {t('Total:')} {formatTokensWan(totalTokens)}
         </span>
+        {props.headerActions != null && (
+          <div className='ml-auto min-w-0'>{props.headerActions}</div>
+        )}
       </div>
       <div className='h-[300px] p-1.5 sm:h-96 sm:p-2'>
         {themeReady && spec && (

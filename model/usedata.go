@@ -192,10 +192,12 @@ func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*Quota
 	return quotaDatas, err
 }
 
-// ChannelQuotaData 按渠道聚合的看板数据，ChannelName 由 channels 表回填
+// ChannelQuotaData 按渠道聚合的看板数据，ChannelName 由 channels 表回填；
+// ModelName 在按模型聚合的查询里回填（渠道聚合查询里为空）
 type ChannelQuotaData struct {
 	ChannelID        int    `json:"channel_id" gorm:"column:channel_id"`
 	ChannelName      string `json:"channel_name" gorm:"-"`
+	ModelName        string `json:"model_name,omitempty" gorm:"column:model_name"`
 	CreatedAt        int64  `json:"created_at" gorm:"column:created_at"`
 	TokenUsed        int    `json:"token_used" gorm:"column:token_used"`
 	Count            int    `json:"count" gorm:"column:count"`
@@ -210,6 +212,26 @@ func GetQuotaDataGroupByChannel(startTime int64, endTime int64) (quotaData []*Ch
 		Select("channel_id, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(prompt_tokens) as prompt_tokens, sum(completion_tokens) as completion_tokens, sum(cache_tokens) as cache_tokens").
 		Where("created_at >= ? and created_at <= ?", startTime, endTime).
 		Group("channel_id, created_at").
+		Find(&quotaData).Error
+	if err != nil {
+		return nil, err
+	}
+	return quotaData, fillChannelQuotaNames(quotaData)
+}
+
+// GetQuotaModelsByChannel 按模型聚合指定时间范围内的看板数据：channelId > 0
+// 时只统计该渠道（按 模型+时间 分组，channel_id 恒为该值）；channelId <= 0
+// 时统计全部渠道，仍按 渠道+模型+时间 分组，不跨渠道合并同名模型。
+// ChannelName 由 channels 表回填，channel_id=0 的历史行回填为空。
+func GetQuotaModelsByChannel(startTime int64, endTime int64, channelId int) (quotaData []*ChannelQuotaData, err error) {
+	query := DB.Table("quota_data").
+		Select("channel_id, model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(prompt_tokens) as prompt_tokens, sum(completion_tokens) as completion_tokens, sum(cache_tokens) as cache_tokens").
+		Where("created_at >= ? and created_at <= ?", startTime, endTime)
+	if channelId > 0 {
+		query = query.Where("channel_id = ?", channelId)
+	}
+	err = query.
+		Group("channel_id, model_name, created_at").
 		Find(&quotaData).Error
 	if err != nil {
 		return nil, err

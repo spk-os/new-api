@@ -67,10 +67,12 @@ export async function getUserQuotaDataByUsers(params: {
   return res.data
 }
 
-// Get quota data grouped by channel (admin only); channel names resolved server-side
+// Get quota data grouped by channel (admin only); channel names resolved server-side.
+// When channel_id is set, rows are grouped by model within that channel instead.
 export async function getChannelQuotaDates(params: {
   start_timestamp: number
   end_timestamp: number
+  channel_id?: number
 }) {
   const res = await api.get<{
     success: boolean

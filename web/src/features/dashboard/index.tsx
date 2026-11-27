@@ -96,8 +96,8 @@ const LazyConsumptionDistributionChart = lazy(() =>
 )
 
 const LazyModelTokenChart = lazy(() =>
-  import('./components/models/model-token-chart').then((m) => ({
-    default: m.ModelTokenChart,
+  import('./components/models/model-token-ranking-section').then((m) => ({
+    default: m.ModelTokenRankingSection,
   }))
 )
 
@@ -399,6 +399,7 @@ export function Dashboard() {
                   <LazyModelTokenChart
                     data={modelData}
                     loading={dataLoading}
+                    filters={modelFilters}
                     timeGranularity={
                       modelFilters.time_granularity || DEFAULT_TIME_GRANULARITY
                     }
