@@ -73,6 +73,7 @@ type Log struct {
 	TokenId           int    `json:"token_id" gorm:"default:0;index"`
 	Group             string `json:"group" gorm:"index"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
+	Client            string `json:"client" gorm:"index;type:varchar(128);default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other             string `json:"other"`
@@ -322,11 +323,12 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 }
 
 type RecordConsumeLogParams struct {
-	ChannelId        int               `json:"channel_id"`
-	PromptTokens     int               `json:"prompt_tokens"`
-	CompletionTokens int               `json:"completion_tokens"`
-	ModelName        string            `json:"model_name"`
-	TokenName        string            `json:"token_name"`
+	ChannelId        int                    `json:"channel_id"`
+	PromptTokens     int                    `json:"prompt_tokens"`
+	CompletionTokens int                    `json:"completion_tokens"`
+	CacheTokens      int                    `json:"cache_tokens"`
+	ModelName        string                 `json:"model_name"`
+	TokenName        string                 `json:"token_name"`
 	Quota            int               `json:"quota"`
 	Content          []*common.Message `json:"content"`
 	TokenId          int               `json:"token_id"`
@@ -334,6 +336,31 @@ type RecordConsumeLogParams struct {
 	IsStream         bool              `json:"is_stream"`
 	Group            string            `json:"group"`
 	Other            *LogOther         `json:"other"`
+}
+
+// LoopClientCtxKey is the context key under which RecordConsumeLog stores the
+// resolved client identity (X-Agent-Name / User-Agent + ClientIDResolver) for
+// the AfterRecordConsumeLogHooks. Defined here so both the setter (model) and
+// the reader (service loop-call detection) share one source of truth.
+const LoopClientCtxKey = "_loop_resolved_client"
+
+// AfterRecordConsumeLogHooks are invoked in registration order at the end of
+// RecordConsumeLog (after the consume log row and quota_data are written).
+// They are defined as package vars rather than direct calls so model does not
+// need to import service (the alarm implementation lives in the service
+// package and registers itself in init(); the gateway daily-tier usage
+// counter does the same). createdAt is the same timestamp used for the log
+// row, so the alarm minute-bucket aligns with the recorded request time.
+var AfterRecordConsumeLogHooks []func(c *gin.Context, userId int, createdAt int64, params RecordConsumeLogParams)
+
+// RegisterAfterRecordConsumeLogHook appends a hook invoked at the end of
+// RecordConsumeLog. It replaces the former single-var assignment so multiple
+// consumers (token alarm, daily-tier usage counter) can coexist.
+func RegisterAfterRecordConsumeLogHook(hook func(c *gin.Context, userId int, createdAt int64, params RecordConsumeLogParams)) {
+	if hook == nil {
+		return
+	}
+	AfterRecordConsumeLogHooks = append(AfterRecordConsumeLogHooks, hook)
 }
 
 func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
@@ -346,6 +373,20 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	createdAt := common.GetTimestamp()
 	other := params.Other
+	if other == nil {
+		other = NewLogOther()
+		params.Other = other
+	}
+	// Attach retry history collected by the retry loop (controller/relay_retry_log.go)
+	// to the single consolidated consume log.
+	if attemptsVal, exists := c.Get("_retry_attempts"); exists {
+		if attempts, ok := attemptsVal.([]map[string]interface{}); ok && len(attempts) > 0 {
+			other.MergeAdmin(map[string]any{
+				"retry_attempts": attempts,
+				"retry_count":    len(attempts),
+			})
+		}
+	}
 	content := other.setContent(params.Content)
 	otherStr := other.JSONString()
 	// 判断是否需要记录 IP
@@ -355,6 +396,23 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			needRecordIp = true
 		}
 	}
+	client := c.GetHeader("X-Agent-Name")
+	if client == "" {
+		client = c.GetHeader("User-Agent")
+	}
+	if client == "" {
+		client = "unknown"
+	}
+	if common.ClientIDResolver != nil {
+		client = common.ClientIDResolver(client)
+	}
+	if len(client) > 128 {
+		client = client[:128]
+	}
+	// Expose the resolved client to the AfterRecordConsumeLogHook so loop-call
+	// detection (service package) reuses the exact same identity without
+	// re-deriving it or creating a model→service dependency.
+	c.Set(LoopClientCtxKey, client)
 	log := &Log{
 		UserId:           userId,
 		Username:         username,
@@ -377,6 +435,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			}
 			return ""
 		}(),
+		Client:            client,
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
@@ -387,17 +446,23 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	}
 	if common.DataExportEnabled {
 		LogQuotaData(QuotaDataLogParams{
-			UserID:    userId,
-			Username:  username,
-			ModelName: params.ModelName,
-			Quota:     params.Quota,
-			CreatedAt: createdAt,
-			TokenUsed: params.PromptTokens + params.CompletionTokens,
-			UseGroup:  params.Group,
-			TokenID:   params.TokenId,
-			ChannelID: params.ChannelId,
-			NodeName:  common.NodeName,
+			UserID:           userId,
+			Username:         username,
+			ModelName:        params.ModelName,
+			Quota:            params.Quota,
+			CreatedAt:        createdAt,
+			TokenUsed:        params.PromptTokens + params.CompletionTokens + params.CacheTokens,
+			UseGroup:         params.Group,
+			TokenID:          params.TokenId,
+			ChannelID:        params.ChannelId,
+			NodeName:         common.NodeName,
+			PromptTokens:     params.PromptTokens,
+			CompletionTokens: params.CompletionTokens,
+			CacheTokens:      params.CacheTokens,
 		})
+	}
+	for _, hook := range AfterRecordConsumeLogHooks {
+		hook(c, userId, createdAt, params)
 	}
 }
 
@@ -477,6 +542,7 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+	Client            string
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -510,6 +576,9 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	}
 	if f.Group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
+	}
+	if tx, err = applyExplicitLogTextFilter(tx, "logs.client", f.Client); err != nil {
+		return nil, err
 	}
 	return tx, nil
 }

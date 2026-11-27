@@ -457,6 +457,62 @@ func TestIntersectModelNames(t *testing.T) {
 	require.Equal(t, []string{"gpt-4o", "gpt-4.1"}, result)
 }
 
+func TestBuddySExposedModels(t *testing.T) {
+	t.Run("mapped upstream id is exposed as alias", func(t *testing.T) {
+		exposed := buddySExposedModels(
+			[]string{"dfmodel", "qfmodel"},
+			map[string]string{"deepseek-v4.1-flash": "dfmodel", "qwen3.8-flash": "qfmodel"},
+		)
+
+		require.Equal(t, []string{"deepseek-v4.1-flash", "qwen3.8-flash"}, exposed)
+	})
+
+	t.Run("unmapped upstream model stays as is", func(t *testing.T) {
+		exposed := buddySExposedModels(
+			[]string{"dfmodel", "extra-model"},
+			map[string]string{"deepseek-v4.1-flash": "dfmodel"},
+		)
+
+		require.Equal(t, []string{"deepseek-v4.1-flash", "extra-model"}, exposed)
+	})
+
+	t.Run("alias of an offline upstream model disappears", func(t *testing.T) {
+		exposed := buddySExposedModels(
+			[]string{"qfmodel"},
+			map[string]string{"deepseek-v4.1-flash": "dfmodel", "qwen3.8-flash": "qfmodel"},
+		)
+
+		require.Equal(t, []string{"qwen3.8-flash"}, exposed)
+	})
+
+	t.Run("multiple aliases of one upstream model are sorted and deduped", func(t *testing.T) {
+		exposed := buddySExposedModels(
+			[]string{"dfmodel", "dfmodel"},
+			map[string]string{"zeta-flash": "dfmodel", "alpha-flash": "dfmodel"},
+		)
+
+		require.Equal(t, []string{"alpha-flash", "zeta-flash"}, exposed)
+	})
+
+	t.Run("alias and the upstream id it points to are kept", func(t *testing.T) {
+		exposed := buddySExposedModels(
+			[]string{"qfmodel", "dfmodel"},
+			map[string]string{"deepseek-v4.1-flash": "dfmodel"},
+		)
+
+		require.Equal(t, []string{"qfmodel", "deepseek-v4.1-flash"}, exposed)
+	})
+
+	t.Run("self mapping and cycles are dropped", func(t *testing.T) {
+		exposed := buddySExposedModels(
+			[]string{"dfmodel", "qfmodel"},
+			map[string]string{"dfmodel": "dfmodel", "loop-a": "loop-b", "loop-b": "loop-a"},
+		)
+
+		require.Equal(t, []string{"dfmodel", "qfmodel"}, exposed)
+	})
+}
+
 func TestApplySelectedModelChanges(t *testing.T) {
 	t.Run("add and remove together", func(t *testing.T) {
 		result := applySelectedModelChanges(

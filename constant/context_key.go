@@ -10,11 +10,19 @@ const (
 	ContextKeyOriginalModel    ContextKey = "original_model"
 	ContextKeyRequestStartTime ContextKey = "request_start_time"
 
+	// ContextKeyModelMappedFrom records the original request model name before
+	// it was rewritten by the global model_name_mapping middleware. Set only on
+	// a mapping hit; downstream billing/logging see the mapped name as
+	// original_model, while this key preserves the client-supplied source for
+	// traceability.
+	ContextKeyModelMappedFrom ContextKey = "model_mapped_from"
+
 	/* token related keys */
 	ContextKeyTokenUnlimited         ContextKey = "token_unlimited_quota"
 	ContextKeyTokenKey               ContextKey = "token_key"
 	ContextKeyTokenId                ContextKey = "token_id"
 	ContextKeyTokenGroup             ContextKey = "token_group"
+	ContextKeyTokenSpecificChannelId ContextKey = "specific_channel_id"
 	ContextKeyOriginTasks            ContextKey = "origin_tasks"
 	ContextKeyChannelConstraints     ContextKey = "channel_constraints"
 	ContextKeyTokenModelLimitEnabled ContextKey = "token_model_limit_enabled"
@@ -80,4 +88,16 @@ const (
 	ContextKeyTokenAuditParams ContextKey = "token_audit_params"
 	// ContextKeyTokenAuditSucceeded disambiguates token responses that exceed the audit buffer.
 	ContextKeyTokenAuditSucceeded ContextKey = "token_audit_succeeded"
+	// LLM Gateway routing keys.
+	ContextKeyGatewayPlan            ContextKey = "_gateway_plan"
+	ContextKeyGatewayLockedChannelId ContextKey = "_gateway_locked_channel_id"
+	ContextKeyGatewayClientId        ContextKey = "_gateway_client_id"
+	ContextKeyGatewayTaskId          ContextKey = "_gateway_task_id"
+	ContextKeyGatewayActualModel     ContextKey = "_gateway_actual_model"
+	// ContextKeyGatewayRequestedModel preserves the request's original model
+	// name (e.g. the tier virtual model "auto_high") before the gateway
+	// rewrites the body to a concrete model. SetupContextForSelectedChannel
+	// overwrites ContextKeyOriginalModel with the selected channel's model
+	// for retry purposes, so the virtual name needs its own slot.
+	ContextKeyGatewayRequestedModel ContextKey = "_gateway_requested_model"
 )

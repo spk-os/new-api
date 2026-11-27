@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { api } from '@/lib/api'
 
 import type {
+  ChannelQuotaDataItem,
   FlowQuotaDataItem,
   QuotaDataItem,
   UptimeGroupResult,
@@ -63,6 +64,20 @@ export async function getUserQuotaDataByUsers(params: {
     '/api/data/users',
     { params }
   )
+  return res.data
+}
+
+// Get quota data grouped by channel (admin only); channel names resolved server-side.
+// When channel_id is set, rows are grouped by model within that channel instead.
+export async function getChannelQuotaDates(params: {
+  start_timestamp: number
+  end_timestamp: number
+  channel_id?: number
+}) {
+  const res = await api.get<{
+    success: boolean
+    data: ChannelQuotaDataItem[]
+  }>('/api/data/channels', { params })
   return res.data
 }
 

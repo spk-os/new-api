@@ -22,6 +22,7 @@ import {
   Route,
   CreditCard,
   Layout,
+  Network,
   Settings,
   Shield,
   ShieldAlert,
@@ -91,6 +92,13 @@ function getSystemSettingsNavGroups(t: TFunction): NavGroup[] {
           title: t('Operations'),
           icon: Wrench,
           items: getOperationsSectionNavItems(t),
+        },
+        {
+          title: t('Gateway Routing'),
+          icon: Network,
+          items: [
+            { title: t('Configuration'), url: '/system-settings/gateway' },
+          ],
         },
       ],
     },

@@ -232,6 +232,19 @@ func SetApiRouter(router *gin.Engine) {
 			optionRoute.GET("/waffo-pancake/subscription-product-options", controller.ListWaffoPancakeSubscriptionProductOptions)
 		}
 
+		gatewayRoute := apiRouter.Group("/admin/gateway")
+		gatewayRoute.Use(middleware.RootAuth())
+		{
+			gatewayRoute.GET("/config", controller.GetGatewayConfig)
+			gatewayRoute.PUT("/config", controller.SaveGatewayConfig)
+			gatewayRoute.POST("/config/validate", controller.ValidateGatewayConfig)
+			gatewayRoute.POST("/config/sync", controller.SyncGatewayChannels)
+			gatewayRoute.POST("/route/preview", controller.PreviewGatewayRoute)
+			gatewayRoute.GET("/affinity", controller.GetGatewayAffinity)
+			gatewayRoute.DELETE("/affinity", controller.ClearGatewayAffinity)
+			gatewayRoute.GET("/stats", controller.GetGatewayStats)
+		}
+
 		// Custom OAuth provider management (root only)
 		customOAuthRoute := apiRouter.Group("/custom-oauth-provider")
 		customOAuthRoute.Use(middleware.RootAuth())
@@ -329,6 +342,7 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute.GET("/export", middleware.AdminAuth(), controller.ExportAllLogs)
 		logRoute.GET("/self/export", middleware.UserAuth(), controller.ExportUserLogs)
 		logRoute.GET("/self/search", middleware.UserAuth(), middleware.SearchRateLimit(), controller.SearchUserLogs)
+		logRoute.GET("/content", middleware.AdminAuth(), controller.GetContentLog)
 
 		systemTaskRoute := apiRouter.Group("/system-task")
 		systemTaskRoute.Use(middleware.RootAuth())
@@ -350,6 +364,7 @@ func SetApiRouter(router *gin.Engine) {
 		dataRoute := apiRouter.Group("/data")
 		dataRoute.GET("/", middleware.AdminAuth(), controller.GetAllQuotaDates)
 		dataRoute.GET("/users", middleware.AdminAuth(), controller.GetQuotaDatesByUser)
+		dataRoute.GET("/channels", middleware.AdminAuth(), controller.GetQuotaDatesByChannel)
 		dataRoute.GET("/self", middleware.UserAuth(), controller.GetUserQuotaDates)
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
 		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)

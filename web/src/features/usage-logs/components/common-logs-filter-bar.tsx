@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQueryClient, useIsFetching, useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
 import { Eye, EyeOff } from 'lucide-react'
@@ -43,6 +43,8 @@ import { getGroups } from '@/features/users/api'
 import { useMediaQuery } from '@/hooks'
 import { getUserGroups } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getChannels } from '@/features/channels/api'
+import { channelsQueryKeys } from '@/features/channels/lib/channel-actions'
 
 import { LOG_TYPE_ALL_VALUE, LOG_TYPE_FILTERS } from '../constants'
 import { buildSearchParams } from '../lib/filter'
@@ -64,6 +66,9 @@ type LogTypeValue = (typeof LOG_TYPE_FILTERS)[number]['value']
 const logTypeValueSet = new Set<string>(
   LOG_TYPE_FILTERS.map((type) => type.value)
 )
+
+const ALL_CHANNELS_VALUE = 'all'
+const CHANNEL_LIST_PARAMS = { p: 1, page_size: 1000, id_sort: true }
 
 type CommonLogDraft = {
   sourceKey: string
@@ -94,6 +99,7 @@ function buildSearchSourceKey(values: {
   username?: unknown
   requestId?: unknown
   upstreamRequestId?: unknown
+  client?: unknown
   type?: unknown
 }) {
   return [
@@ -106,6 +112,7 @@ function buildSearchSourceKey(values: {
     values.username,
     values.requestId,
     values.upstreamRequestId,
+    values.client,
     Array.isArray(values.type) ? values.type.join(',') : values.type,
   ]
     .map((value) => String(value ?? ''))
@@ -158,6 +165,7 @@ export function CommonLogsFilterBar<TData>(
       username: searchParams.username,
       requestId: searchParams.requestId,
       upstreamRequestId: searchParams.upstreamRequestId,
+      client: searchParams.client,
       type: searchParams.type,
     }
     const filters: CommonLogFilters = {
@@ -172,6 +180,7 @@ export function CommonLogsFilterBar<TData>(
       username: searchParams.username || undefined,
       requestId: searchParams.requestId || undefined,
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
+      client: searchParams.client || undefined,
     }
     return {
       sourceKey: buildSearchSourceKey(sourceValues),
@@ -188,6 +197,7 @@ export function CommonLogsFilterBar<TData>(
     searchParams.username,
     searchParams.requestId,
     searchParams.upstreamRequestId,
+    searchParams.client,
     searchParams.type,
   ])
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
@@ -267,7 +277,8 @@ export function CommonLogsFilterBar<TData>(
     !!filters.username ||
     !!filters.channel ||
     !!filters.requestId ||
-    !!filters.upstreamRequestId
+    !!filters.upstreamRequestId ||
+    !!filters.client
 
   const hasTypeFilter = logType !== LOG_TYPE_ALL_VALUE
   const hasAdditionalFilters =
@@ -279,6 +290,7 @@ export function CommonLogsFilterBar<TData>(
     isAdmin ? filters.channel : undefined,
     filters.requestId,
     filters.upstreamRequestId,
+    filters.client,
   ].filter(Boolean).length
   const sensitiveInputClass = sensitiveVisible
     ? undefined
@@ -296,6 +308,32 @@ export function CommonLogsFilterBar<TData>(
   const deprecatedTypeDescription = t(
     'Only used to find historical logs. New records are available in Audit Logs.'
   )
+  const { data: channelsData } = useQuery({
+    queryKey: channelsQueryKeys.list(CHANNEL_LIST_PARAMS),
+    queryFn: () => getChannels(CHANNEL_LIST_PARAMS),
+    enabled: isAdmin,
+    staleTime: 5 * 60 * 1000,
+  })
+  const channels = useMemo(
+    () => channelsData?.data?.items ?? [],
+    [channelsData]
+  )
+  const channelItems = useMemo(
+    () => [
+      { value: ALL_CHANNELS_VALUE, label: t('All Channels') },
+      ...channels.map((channel) => ({
+        value: String(channel.id),
+        label: `${channel.name} (#${channel.id})`,
+      })),
+    ],
+    [channels, t]
+  )
+  const channelValue = filters.channel
+    ? String(filters.channel)
+    : ALL_CHANNELS_VALUE
+  const channelLabel =
+    channelItems.find((item) => item.value === channelValue)?.label ??
+    (filters.channel ? `#${filters.channel}` : t('All Channels'))
 
   const statsBar = <CommonLogsStats />
   const sensitiveToggle = (
@@ -457,12 +495,30 @@ export function CommonLogsFilterBar<TData>(
       )}
       {isAdmin && (
         <LogsFilterField>
-          <LogsFilterInput
-            placeholder={t('Channel ID')}
-            value={filters.channel || ''}
-            onChange={(e) => handleChange('channel', e.target.value)}
-            onKeyDown={handleKeyDown}
-          />
+          <Select
+            items={channelItems}
+            value={channelValue}
+            onValueChange={(value) => {
+              const nextChannel =
+                typeof value === 'string' && value !== ALL_CHANNELS_VALUE
+                  ? value
+                  : undefined
+              handleChange('channel', nextChannel)
+            }}
+          >
+            <SelectTrigger>
+              <SelectValue>{channelLabel}</SelectValue>
+            </SelectTrigger>
+            <SelectContent alignItemWithTrigger={false}>
+              <SelectGroup>
+                {channelItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
         </LogsFilterField>
       )}
       <LogsFilterField>
@@ -478,6 +534,14 @@ export function CommonLogsFilterBar<TData>(
           placeholder={t('Upstream Request ID')}
           value={filters.upstreamRequestId || ''}
           onChange={(e) => handleChange('upstreamRequestId', e.target.value)}
+          onKeyDown={handleKeyDown}
+        />
+      </LogsFilterField>
+      <LogsFilterField>
+        <LogsFilterInput
+          placeholder={t('Client')}
+          value={filters.client || ''}
+          onChange={(e) => handleChange('client', e.target.value)}
           onKeyDown={handleKeyDown}
         />
       </LogsFilterField>

@@ -3,6 +3,7 @@ package relay
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/constant"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -13,12 +14,14 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/aws"
 	"github.com/QuantumNous/new-api/relay/channel/baidu"
 	"github.com/QuantumNous/new-api/relay/channel/baidu_v2"
+	"github.com/QuantumNous/new-api/relay/channel/buddys"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/cloudflare"
 	"github.com/QuantumNous/new-api/relay/channel/codex"
 	"github.com/QuantumNous/new-api/relay/channel/cohere"
 	"github.com/QuantumNous/new-api/relay/channel/coze"
 	"github.com/QuantumNous/new-api/relay/channel/deepseek"
+	"github.com/QuantumNous/new-api/relay/channel/deveco"
 	"github.com/QuantumNous/new-api/relay/channel/dify"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/jimeng"
@@ -30,6 +33,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/newapi"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/opencode"
 	"github.com/QuantumNous/new-api/relay/channel/palm"
 	"github.com/QuantumNous/new-api/relay/channel/perplexity"
 	"github.com/QuantumNous/new-api/relay/channel/replicate"
@@ -40,6 +44,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/tencent"
 	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	"github.com/QuantumNous/new-api/relay/channel/volcengine"
+	"github.com/QuantumNous/new-api/relay/channel/workbuddy"
 	"github.com/QuantumNous/new-api/relay/channel/xai"
 	"github.com/QuantumNous/new-api/relay/channel/xunfei"
 	"github.com/QuantumNous/new-api/relay/channel/zhipu"
@@ -123,6 +128,14 @@ func GetAdaptor(apiType int) channel.Adaptor {
 		return &sub2api.Adaptor{}
 	case constant.APITypeNewAPI:
 		return &newapi.Adaptor{}
+	case constant.APITypeOpenCode:
+		return &opencode.Adaptor{}
+	case constant.APITypeDevEco:
+		return &deveco.Adaptor{}
+	case constant.APITypeWorkBuddy:
+		return &workbuddy.Adaptor{}
+	case constant.APITypeBuddyS:
+		return &buddys.Adaptor{}
 	}
 	return nil
 }
@@ -130,6 +143,11 @@ func GetAdaptor(apiType int) channel.Adaptor {
 func GetTaskPlatform(c *gin.Context) constant.TaskPlatform {
 	if pluginKey := c.GetString("task_plugin_key"); pluginKey != "" {
 		return constant.TaskPlatform(pluginKey)
+	}
+	// Agnes 视频：渠道类型为 OpenAI 兼容，但提交后必须用 video_id 走
+	// /agnesapi 轮询，按模型名前缀分流出独立平台，避免落入 sora 轮询。
+	if strings.HasPrefix(c.GetString("original_model"), "agnes-video-") {
+		return constant.TaskPlatformAgnes
 	}
 	channelType := c.GetInt("channel_type")
 	if channelType > 0 {

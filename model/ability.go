@@ -2,7 +2,6 @@ package model
 
 import (
 	"errors"
-	"sort"
 	"strings"
 	"sync"
 
@@ -109,57 +108,101 @@ func GetChannel(
 	model string,
 	retry int,
 	filters []dto.ChannelFilter,
+	excludeChannelIds []int,
 ) (*Channel, error) {
-	var abilities []Ability
-	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+	if len(excludeChannelIds) == 0 {
+		return getChannelOriginal(group, model, retry, filters)
+	}
+
+	// When exclusion is active, query all distinct priorities upfront so we can
+	// fall through to lower priority levels if all channels at a given priority
+	// are excluded (getChannelQuery/getPriority clamps retry, preventing fall-through).
+	var priorities []int
+	err := DB.Model(&Ability{}).
+		Select("DISTINCT(priority)").
+		Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
+		Order("priority DESC").
+		Pluck("priority", &priorities).Error
 	if err != nil {
 		return nil, err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
-	if len(abilities) > 0 {
-		priorities := make([]int64, 0)
-		seen := make(map[int64]bool)
-		for _, ability := range abilities {
-			priority := int64(0)
-			if ability.Priority != nil {
-				priority = *ability.Priority
-			}
-			if !seen[priority] {
-				seen[priority] = true
-				priorities = append(priorities, priority)
-			}
-		}
-		sort.Slice(priorities, func(i, j int) bool { return priorities[i] > priorities[j] })
-		if retry >= len(priorities) {
-			retry = len(priorities) - 1
-		}
-		targetPriority := priorities[retry]
-		abilities = lo.Filter(abilities, func(ability Ability, _ int) bool {
-			return ability.Priority == nil && targetPriority == 0 || ability.Priority != nil && *ability.Priority == targetPriority
-		})
+	if len(priorities) == 0 {
+		return nil, nil
 	}
-	channel := Channel{}
-	if len(abilities) > 0 {
-		// Randomly choose one
+
+	for _, priority := range priorities {
+		var abilities []Ability
+		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = ?", group, model, true, priority).
+			Order("weight DESC").Find(&abilities).Error
+		if err != nil {
+			return nil, err
+		}
+		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+		filtered := make([]Ability, 0, len(abilities))
+		for _, ability := range abilities {
+			excluded := false
+			for _, excludeId := range excludeChannelIds {
+				if ability.ChannelId == excludeId {
+					excluded = true
+					break
+				}
+			}
+			if !excluded {
+				filtered = append(filtered, ability)
+			}
+		}
+		abilities = filtered
+		if len(abilities) == 0 {
+			continue
+		}
+		channel := Channel{}
 		weightSum := uint(0)
 		for _, ability_ := range abilities {
 			weightSum += ability_.Weight + 10
 		}
-		// Randomly choose one
 		weight := common.GetRandomInt(int(weightSum))
 		for _, ability_ := range abilities {
 			weight -= int(ability_.Weight) + 10
-			//log.Printf("weight: %d, ability weight: %d", weight, *ability_.Weight)
 			if weight <= 0 {
 				channel.Id = ability_.ChannelId
 				break
 			}
 		}
-	} else {
-		return nil, nil
+		err = DB.First(&channel, "id = ?", channel.Id).Error
+		return &channel, err
 	}
-	err = DB.First(&channel, "id = ?", channel.Id).Error
-	return &channel, err
+	return nil, nil
+}
+
+func getChannelOriginal(group string, model string, retry int, filters []dto.ChannelFilter) (*Channel, error) {
+	var abilities []Ability
+	channelQuery, err := getChannelQuery(group, model, retry)
+	if err != nil {
+		return nil, err
+	}
+	err = channelQuery.Order("weight DESC").Find(&abilities).Error
+	if err != nil {
+		return nil, err
+	}
+	abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	channel := Channel{}
+	if len(abilities) > 0 {
+		weightSum := uint(0)
+		for _, ability_ := range abilities {
+			weightSum += ability_.Weight + 10
+		}
+		weight := common.GetRandomInt(int(weightSum))
+		for _, ability_ := range abilities {
+			weight -= int(ability_.Weight) + 10
+			if weight <= 0 {
+				channel.Id = ability_.ChannelId
+				break
+			}
+		}
+		err = DB.First(&channel, "id = ?", channel.Id).Error
+		return &channel, err
+	}
+	return nil, nil
 }
 
 // filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters

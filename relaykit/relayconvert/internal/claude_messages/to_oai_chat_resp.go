@@ -14,15 +14,31 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// ClaudeToolUseBlock 累积流式 tool_use 内容块。
+// content_block_start 携带 id/name，content_block_delta(input_json_delta)
+// 的 partial_json 片段按 index 拼接到 Input。
+type ClaudeToolUseBlock struct {
+	Index int
+	ID    string
+	Name  string
+	Input strings.Builder
+}
+
 type ClaudeResponseInfo struct {
 	ResponseId   string
-	Created      int64
-	Model        string
+	Created     int64
+	Model       string
 	ResponseText strings.Builder
+	// PlainText 累积纯 text/thinking 内容，不含 tool_use 的 name/input 片段。
+	// ResponseText 保留上游语义（含 tool 内容，供输出 token fallback 估算）；
+	// SPK-OS 的 content log 聚合用 PlainText，避免 tool 内容混进 text 块。
+	PlainText strings.Builder
 	// ToolUseCount counts streamed tool_use blocks for the output-token fallback.
 	ToolUseCount int
-	Usage        *dto.Usage
-	Done         bool
+	// ToolUses 累积流式响应中的 tool_use 块，供 content log 聚合时还原。
+	ToolUses []ClaudeToolUseBlock
+	Usage    *dto.Usage
+	Done     bool
 
 	// Only snapshots synthesized from partial display usage may be refreshed by
 	// later display deltas. Serialized BillingUsage always remains authoritative.
@@ -522,12 +538,25 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 		if claudeResponse.Delta != nil {
 			if claudeResponse.Delta.Text != nil {
 				claudeInfo.ResponseText.WriteString(*claudeResponse.Delta.Text)
+				claudeInfo.PlainText.WriteString(*claudeResponse.Delta.Text)
 			}
 			if claudeResponse.Delta.Thinking != nil {
 				claudeInfo.ResponseText.WriteString(*claudeResponse.Delta.Thinking)
+				claudeInfo.PlainText.WriteString(*claudeResponse.Delta.Thinking)
 			}
 			if claudeResponse.Delta.PartialJson != nil {
 				claudeInfo.ResponseText.WriteString(*claudeResponse.Delta.PartialJson)
+			}
+			// 累积 tool_use 的输入参数片段（input_json_delta），
+			// 按 content block index 定位到对应的 ToolUses 条目。
+			if claudeResponse.Delta.Type == "input_json_delta" && claudeResponse.Delta.PartialJson != nil {
+				idx := claudeResponse.GetIndex()
+				for i := range claudeInfo.ToolUses {
+					if claudeInfo.ToolUses[i].Index == idx {
+						claudeInfo.ToolUses[i].Input.WriteString(*claudeResponse.Delta.PartialJson)
+						break
+					}
+				}
 			}
 		}
 	} else if claudeResponse.Type == "message_delta" {
@@ -561,6 +590,14 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 		if block := claudeResponse.ContentBlock; block != nil && block.Type == "tool_use" {
 			claudeInfo.ResponseText.WriteString(block.Name)
 			claudeInfo.ToolUseCount++
+		}
+		// 记录 tool_use 块的 id/name，后续 input_json_delta 按 index 填充。
+		if claudeResponse.ContentBlock != nil && claudeResponse.ContentBlock.Type == "tool_use" {
+			claudeInfo.ToolUses = append(claudeInfo.ToolUses, ClaudeToolUseBlock{
+				Index: claudeResponse.GetIndex(),
+				ID:    claudeResponse.ContentBlock.Id,
+				Name:  claudeResponse.ContentBlock.Name,
+			})
 		}
 	} else {
 		return false

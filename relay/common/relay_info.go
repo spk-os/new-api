@@ -343,8 +343,15 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 
 	// reset some fields based on channel meta
 	// 重置某些字段，例如模型名称等
+	// After a gateway model failover the request body already carries the new
+	// model while "original_model" still names the chain head; the body model
+	// is what the channel was set up for and must reach the upstream.
 	if info.Request != nil {
-		info.Request.SetModelName(info.OriginModelName)
+		modelName := info.OriginModelName
+		if info.ChannelMeta != nil && info.ChannelMeta.UpstreamModelName != "" {
+			modelName = info.ChannelMeta.UpstreamModelName
+		}
+		info.Request.SetModelName(modelName)
 	}
 }
 

@@ -31,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/router"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/service/gateway"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -110,6 +111,16 @@ func main() {
 	// Warm pricing after channel cache initialization so Advanced Custom
 	// endpoint inference can read cached route settings on first request.
 	model.GetPricing()
+
+	// WorkBuddy 渠道启动时拉取 /v3/config 模型花名册，保持模型名与上游一致。
+	// 默认关闭：上游花名册含过时模型，全量覆盖会复活手工清理；需要时设
+	// WORKBUDDY_STARTUP_MODEL_SYNC=true 开启。
+	if common.GetEnvOrDefaultBool("WORKBUDDY_STARTUP_MODEL_SYNC", false) {
+		go controller.SyncWorkBuddyChannelModelsAtStartup()
+	}
+
+	// BuddyS 渠道启动时按上游 /models 对齐渠道模型。
+	go controller.SyncBuddySChannelModelsAtStartup()
 
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
@@ -198,6 +209,10 @@ func main() {
 	server.Use(middleware.Version())
 	server.Use(middleware.I18n())
 	middleware.SetUpLogger(server)
+
+	registerContentCaptureMiddleware(server)
+	registerGatewayMiddleware(server)
+
 	InjectUmamiAnalytics()
 	InjectGoogleAnalytics()
 
@@ -335,6 +350,29 @@ func InitResources() error {
 	}
 	model.InitOptionMap()
 
+	gateway.SetDBHooks(
+		func(key string) (string, bool) {
+			common.OptionMapRWMutex.RLock()
+			val, ok := common.OptionMap[key]
+			common.OptionMapRWMutex.RUnlock()
+			return val, ok
+		},
+		model.UpdateOption,
+	)
+	// 网关配置保存（SaveConfig）时同步渠道与成本：yaml order→渠道 priority、
+	// provider key/models/status→渠道，保证"保存并应用"双向一致。
+	gateway.SetSyncHooks(
+		func(cfg *gateway.GatewayYaml) (*gateway.SyncResult, error) {
+			return gateway.SyncChannels(cfg)
+		},
+		func(cfg *gateway.GatewayYaml) (*gateway.CostSyncResult, error) {
+			return gateway.SyncCost(cfg.Cost)
+		},
+	)
+	gateway.InitGatewayConfig()
+
+	initContentLogger()
+
 	// 清理旧的磁盘缓存文件
 	common.CleanupOldCacheFiles()
 
@@ -376,4 +414,18 @@ func InitResources() error {
 	service.StartAuthArtifactCleanup()
 
 	return nil
+}
+
+func registerContentCaptureMiddleware(server *gin.Engine) {
+	service.InitContentCaptureRoutes(server)
+}
+
+func registerGatewayMiddleware(server *gin.Engine) {
+	server.Use(gateway.GatewayStrategyMiddleware())
+	common.GatewayConfigReloadHook = gateway.HandleGatewayOptionUpdate
+	common.SysLog("gateway: strategy middleware registered")
+}
+
+func initContentLogger() {
+	service.InitContentLogger()
 }

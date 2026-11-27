@@ -243,11 +243,23 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/log/self/search":                  accessTokenScopeRule("usage:read"),
 	"GET /api/log/export":                       accessTokenScopeRule("log:read"),
 	"GET /api/log/self/export":                  accessTokenScopeRule("usage:read"),
+	"GET /api/log/content":                      accessTokenScopeRule("log:read"),
 	"GET /api/data/":                            accessTokenScopeRule("log:read"),
 	"GET /api/data/users":                       accessTokenScopeRule("log:read"),
 	"GET /api/data/self":                        accessTokenScopeRule("usage:read"),
 	"GET /api/data/flow":                        accessTokenScopeRule("log:read"),
 	"GET /api/data/flow/self":                   accessTokenScopeRule("usage:read"),
+	"GET /api/data/channels":                    accessTokenScopeRule("log:read"),
+
+	// router/api-router.go: /api/admin/gateway (SPK-OS gateway admin, root only)
+	"GET /api/admin/gateway/config":           accessTokenScopeRule("ops:read"),
+	"PUT /api/admin/gateway/config":           accessTokenScopeRule("ops:write"),
+	"POST /api/admin/gateway/config/validate": accessTokenScopeRule("ops:write"),
+	"POST /api/admin/gateway/config/sync":     accessTokenScopeRule("ops:write"),
+	"POST /api/admin/gateway/route/preview":   accessTokenScopeRule("ops:read"),
+	"GET /api/admin/gateway/affinity":         accessTokenScopeRule("ops:read"),
+	"DELETE /api/admin/gateway/affinity":      accessTokenScopeRule("ops:write"),
+	"GET /api/admin/gateway/stats":            accessTokenScopeRule("ops:read"),
 
 	// router/api-router.go: /api/group, /api/prefill_group
 	"GET /api/group/":               accessTokenScopeRule("group:read"),

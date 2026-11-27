@@ -163,6 +163,56 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
   59: {
     id: 59,
     name: CHANNEL_TYPES[59],
+    icon: 'openai',
+    defaultBaseUrl: 'https://opencode.ai/zen',
+    hints: {
+      key: 'Zen account key, or "public" for anonymous free tier',
+      models:
+        'Free models from OpenCode Zen, e.g. mimo-v2.5-free, deepseek-v4-flash-free',
+      baseUrl: 'Default: https://opencode.ai/zen',
+    },
+  },
+  60: {
+    id: 60,
+    name: CHANNEL_TYPES[60],
+    icon: 'openai',
+    defaultBaseUrl: 'https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2',
+    hints: {
+      key: 'Long-lived jwtToken from deveco CLI login (refreshes access token automatically), or a raw access token for short-term testing',
+      models: 'Models served by DevEco Code, e.g. GLM-5.3',
+      baseUrl:
+        'Default: https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2',
+    },
+  },
+  61: {
+    id: 61,
+    name: CHANNEL_TYPES[61],
+    icon: 'openai',
+    defaultBaseUrl: 'https://www.workbuddy.cn',
+    hints: {
+      key: 'Credential JSON exported from Windows WorkBuddy: {"accessToken":"...","refreshToken":"...","uid":"...","enterpriseId":"...","domain":"..."} (refreshes access token automatically), or a raw access token for short-term testing',
+      models:
+        'Built-in WorkBuddy models, e.g. hy4-preview, deepseek-v4.1-flash, kimi-k3',
+      baseUrl:
+        'Default: https://www.workbuddy.cn (backup: https://copilot.tencent.com)',
+    },
+  },
+  62: {
+    id: 62,
+    name: CHANNEL_TYPES[62],
+    icon: 'openai',
+    defaultBaseUrl: 'http://192.168.56.1:3032/v1',
+    hints: {
+      key: 'Format: sk-... (static key issued by the BuddyS gateway)',
+      models:
+        'Synced from the upstream /v1/models on every gateway startup and channel save',
+      baseUrl:
+        'BuddyS gateway address, e.g. http://192.168.56.1:3032/v1 (a trailing /v1 is not duplicated)',
+    },
+  },
+  64: {
+    id: 64,
+    name: CHANNEL_TYPES[64],
     icon: 'Sub2API',
     hints: {
       baseUrl: 'Sub2API gateway base URL',
@@ -170,9 +220,9 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
       models: 'Models fetched from upstream /v1/models',
     },
   },
-  60: {
-    id: 60,
-    name: CHANNEL_TYPES[60],
+  65: {
+    id: 65,
+    name: CHANNEL_TYPES[65],
     icon: 'NewAPI',
     hints: {
       baseUrl: 'Base URL is required for this channel type',

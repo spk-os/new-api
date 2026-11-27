@@ -119,10 +119,11 @@ func GetRandomSatisfiedChannel(
 	model string,
 	retry int,
 	filters []dto.ChannelFilter,
+	excludeChannelIds []int,
 ) (*Channel, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, retry, filters)
+		return GetChannel(group, model, retry, filters, excludeChannelIds)
 	}
 
 	channelSyncLock.RLock()
@@ -135,6 +136,23 @@ func GetRandomSatisfiedChannel(
 	if len(channels) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(model)
 		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+	}
+
+	if len(excludeChannelIds) > 0 {
+		filtered := make([]int, 0, len(channels))
+		for _, channelId := range channels {
+			excluded := false
+			for _, excludeId := range excludeChannelIds {
+				if channelId == excludeId {
+					excluded = true
+					break
+				}
+			}
+			if !excluded {
+				filtered = append(filtered, channelId)
+			}
+		}
+		channels = filtered
 	}
 
 	if len(channels) == 0 {
@@ -232,6 +250,12 @@ func CacheGetChannel(id int) (*Channel, error) {
 
 func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	if !common.MemoryCacheEnabled {
+		// Guard against a nil DB (unit tests that never call InitDB): fail
+		// with the usual "not found" error instead of panicking on a nil
+		// gorm handle.
+		if DB == nil {
+			return nil, fmt.Errorf("channel #%d no longer exists", id)
+		}
 		channel, err := GetChannelById(id, true)
 		if err != nil {
 			return nil, err
@@ -270,7 +294,105 @@ func CacheUpdateChannelStatus(id int, status int) {
 				}
 			}
 		}
+	} else {
+		// re-add the channel to group2model2channels when it is enabled
+		channel, ok := channelsIDM[id]
+		if !ok {
+			return
+		}
+		groups := strings.Split(channel.Group, ",")
+		for _, group := range groups {
+			models := strings.Split(channel.Models, ",")
+			for _, model := range models {
+				if _, ok := group2model2channels[group]; !ok {
+					group2model2channels[group] = make(map[string][]int)
+				}
+				if _, ok := group2model2channels[group][model]; !ok {
+					group2model2channels[group][model] = make([]int, 0)
+				}
+				found := false
+				for _, channelId := range group2model2channels[group][model] {
+					if channelId == id {
+						found = true
+						break
+					}
+				}
+				if !found {
+					group2model2channels[group][model] = append(group2model2channels[group][model], id)
+					// re-sort by priority (descending)
+					sort.Slice(group2model2channels[group][model], func(i, j int) bool {
+						ci := channelsIDM[group2model2channels[group][model][i]]
+						cj := channelsIDM[group2model2channels[group][model][j]]
+						if ci == nil || cj == nil {
+							return false
+						}
+						return ci.GetPriority() > cj.GetPriority()
+					})
+				}
+			}
+		}
 	}
+}
+
+// CacheGetAnyChannelForModel searches channelsIDM for any channel that serves
+// the given model in the given group, for last-resort recovery when normal
+// selection returns nil (all channels exhausted/tried/in cooldown).
+//
+// It scans in two passes:
+//  1. Auto-disabled channels (status=ChannelStatusAutoDisabled) — preferred
+//     because they need re-enabling.
+//  2. Enabled channels (status=ChannelStatusEnabled) — returned only when no
+//     auto-disabled channel matches. These are channels that are enabled but
+//     in cooldown or already tried; the caller clears their cooldown so they
+//     can be retried on the same model.
+//
+// Manually disabled channels are respected and never auto-recovered.
+func CacheGetAnyChannelForModel(group string, model string) *Channel {
+	if !common.MemoryCacheEnabled {
+		return nil
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+
+	var autoDisabledCandidates []*Channel
+	var enabledCandidates []*Channel
+	for _, channel := range channelsIDM {
+		if channel.Status == common.ChannelStatusManuallyDisabled {
+			continue // never auto-recover manually disabled channels
+		}
+		// check if channel serves this group
+		groups := strings.Split(channel.Group, ",")
+		groupMatch := false
+		for _, g := range groups {
+			if g == group {
+				groupMatch = true
+				break
+			}
+		}
+		if !groupMatch {
+			continue
+		}
+		models := strings.Split(channel.Models, ",")
+		for _, m := range models {
+			if m == model {
+				if channel.Status == common.ChannelStatusAutoDisabled {
+					autoDisabledCandidates = append(autoDisabledCandidates, channel)
+				} else if channel.Status == common.ChannelStatusEnabled {
+					enabledCandidates = append(enabledCandidates, channel)
+				}
+				break
+			}
+		}
+	}
+	// Prefer auto-disabled channels (they need re-enabling)
+	if len(autoDisabledCandidates) > 0 {
+		return autoDisabledCandidates[rand.Intn(len(autoDisabledCandidates))]
+	}
+	// Last resort: return enabled channels (they just need cooldown cleared)
+	if len(enabledCandidates) > 0 {
+		return enabledCandidates[rand.Intn(len(enabledCandidates))]
+	}
+	return nil
 }
 
 func CacheUpdateChannel(channel *Channel) {

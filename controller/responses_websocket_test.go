@@ -713,8 +713,12 @@ func TestResponsesWebSocketDialsNativeResponsesChannelTypes(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("HTTP request did not finish")
 			}
-			// The polling multi-key channel rotates to its second key for the HTTP request.
-			assert.Equal(t, tc.want("upstream-second"), <-targets)
+			// SPK-OS local multi-key semantics: GetNextEnabledKey is sticky
+			// (the polling index points at the key just used, and rotation
+			// only happens explicitly via AdvanceToNextKey during retries,
+			// see commit 6d22016e9). A second successful request therefore
+			// reuses the same key instead of rotating to the second one.
+			assert.Equal(t, tc.want("upstream-first"), <-targets)
 			fixture.closeAndWait(t)
 			assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
 		})

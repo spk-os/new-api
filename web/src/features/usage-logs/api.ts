@@ -181,3 +181,8 @@ export async function getTaskArtifacts(taskId: string) {
   )
   return parseTaskArtifactsResponse(response.data)
 }
+
+export const getContentLog = (requestId: string) =>
+  api
+    .get(`/api/log/content?request_id=${encodeURIComponent(requestId)}`)
+    .then((r) => r.data)

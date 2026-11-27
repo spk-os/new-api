@@ -95,6 +95,24 @@ const LazyConsumptionDistributionChart = lazy(() =>
   }))
 )
 
+const LazyModelTokenChart = lazy(() =>
+  import('./components/models/model-token-ranking-section').then((m) => ({
+    default: m.ModelTokenRankingSection,
+  }))
+)
+
+const LazyChannelTokenChart = lazy(() =>
+  import('./components/models/channel-token-chart').then((m) => ({
+    default: m.ChannelTokenChart,
+  }))
+)
+
+const LazyModelTokenTrendChart = lazy(() =>
+  import('./components/models/model-token-trend-chart').then((m) => ({
+    default: m.ModelTokenTrendChart,
+  }))
+)
+
 const LazyPerformanceOverview = lazy(() =>
   import('./components/models/performance-overview').then((m) => ({
     default: m.PerformanceOverview,
@@ -371,6 +389,42 @@ export function Dashboard() {
                     defaultChartType={
                       chartPreferences.consumptionDistributionChart
                     }
+                    timeGranularity={
+                      modelFilters.time_granularity || DEFAULT_TIME_GRANULARITY
+                    }
+                  />
+                </Suspense>
+              </FadeIn>
+              <FadeIn delay={0.125}>
+                <Suspense fallback={<ModelChartsFallback />}>
+                  <LazyModelTokenChart
+                    data={modelData}
+                    loading={dataLoading}
+                    filters={modelFilters}
+                    timeGranularity={
+                      modelFilters.time_granularity || DEFAULT_TIME_GRANULARITY
+                    }
+                  />
+                </Suspense>
+              </FadeIn>
+              {isAdmin && (
+                <FadeIn delay={0.13}>
+                  <Suspense fallback={<ModelChartsFallback />}>
+                    <LazyChannelTokenChart
+                      filters={modelFilters}
+                      timeGranularity={
+                        modelFilters.time_granularity ||
+                        DEFAULT_TIME_GRANULARITY
+                      }
+                    />
+                  </Suspense>
+                </FadeIn>
+              )}
+              <FadeIn delay={0.15}>
+                <Suspense fallback={<ModelChartsFallback />}>
+                  <LazyModelTokenTrendChart
+                    data={modelData}
+                    loading={dataLoading}
                     timeGranularity={
                       modelFilters.time_granularity || DEFAULT_TIME_GRANULARITY
                     }

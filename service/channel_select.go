@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -117,6 +118,19 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	selectGroup := param.TokenGroup
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	filters := GetChannelConstraints(param.Ctx).Filters
+	excludeChannelIds := parseExcludeChannelIds(param.Ctx)
+
+	// Build combined exclude list: tried channels + channels in cooldown
+	cooldownIds := GetCooldownChannelIds()
+	var allExcludeIds []int
+	if len(cooldownIds) > 0 {
+		allExcludeIds = make([]int, 0, len(excludeChannelIds)+len(cooldownIds))
+		allExcludeIds = append(allExcludeIds, excludeChannelIds...)
+		allExcludeIds = append(allExcludeIds, cooldownIds...)
+		logger.LogDebug(param.Ctx, "排除冷却渠道: %v", cooldownIds)
+	} else {
+		allExcludeIds = excludeChannelIds
+	}
 
 	if param.TokenGroup == "auto" {
 		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
@@ -147,12 +161,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			channel, _ = model.GetRandomSatisfiedChannel(
-				autoGroup,
-				param.ModelName,
-				priorityRetry,
-				filters,
-			)
+			channel, _ = model.GetRandomSatisfiedChannel(autoGroup, param.ModelName, priorityRetry, filters, allExcludeIds)
+			if channel == nil && len(cooldownIds) > 0 {
+				channel, _ = model.GetRandomSatisfiedChannel(autoGroup, param.ModelName, priorityRetry, filters, excludeChannelIds)
+			}
 			if channel == nil {
 				// Current group has no available channel for this model, try next group
 				// 当前分组没有该模型的可用渠道，尝试下一个分组
@@ -190,16 +202,44 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			break
 		}
 	} else {
-		channel, err = model.GetRandomSatisfiedChannel(
-			param.TokenGroup,
-			param.ModelName,
-			param.GetRetry(),
-			filters,
-		)
+		channel, err = model.GetRandomSatisfiedChannel(param.TokenGroup, param.ModelName, param.GetRetry(), filters, allExcludeIds)
+		if channel == nil && len(cooldownIds) > 0 {
+			channel, err = model.GetRandomSatisfiedChannel(param.TokenGroup, param.ModelName, param.GetRetry(), filters, excludeChannelIds)
+		}
 		if err != nil {
 			return nil, param.TokenGroup, err
 		}
 	}
+
+	if channel == nil {
+		var groupsToTry []string
+		if param.TokenGroup == "auto" {
+			groupsToTry = GetUserAutoGroup(userGroup)
+		} else {
+			groupsToTry = []string{param.TokenGroup}
+		}
+		for _, g := range groupsToTry {
+			fallbackChannel := model.CacheGetAnyChannelForModel(g, param.ModelName)
+			if fallbackChannel != nil {
+				// Only re-enable if the channel was auto-disabled; enabled
+				// channels are returned as-is. The channel's cooldown state is
+				// deliberately NOT cleared here: 429 means the upstream is
+				// rate-limiting, and wiping the failure count every retry made
+				// the cooldown a no-op (a single-channel model hammered the
+				// upstream in a rapid-fire loop). Retrying through a cooling
+				// channel is fine as a last resort — it just must not reset
+				// the breaker bookkeeping.
+				if fallbackChannel.Status != common.ChannelStatusEnabled {
+					model.UpdateChannelStatus(fallbackChannel.Id, "", common.ChannelStatusEnabled, "auto-recovered: last-resort fallback")
+				}
+				common.SysLog(fmt.Sprintf("渠道 #%d 最后手段恢复：分组 %s 模型 %s 无可用渠道，重试已用渠道", fallbackChannel.Id, g, param.ModelName))
+				channel = fallbackChannel
+				selectGroup = g
+				break
+			}
+		}
+	}
+
 	return channel, selectGroup, nil
 }
 
@@ -389,4 +429,18 @@ func pinnedChannelUnavailable(pin dto.ChannelPin, statusCode int, messageID stri
 // trail, which the retry log and the consume log's admin_info both read.
 func AppendUsedChannel(c *gin.Context, channelID int) {
 	c.Set("use_channel", append(c.GetStringSlice("use_channel"), fmt.Sprintf("%d", channelID)))
+}
+
+func parseExcludeChannelIds(c *gin.Context) []int {
+	useChannelStrs := c.GetStringSlice("use_channel")
+	if len(useChannelStrs) == 0 {
+		return nil
+	}
+	excludeIds := make([]int, 0, len(useChannelStrs))
+	for _, s := range useChannelStrs {
+		if id, err := strconv.Atoi(s); err == nil {
+			excludeIds = append(excludeIds, id)
+		}
+	}
+	return excludeIds
 }

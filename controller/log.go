@@ -28,6 +28,7 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 		Group:             c.Query("group"),
 		RequestId:         c.Query("request_id"),
 		UpstreamRequestId: c.Query("upstream_request_id"),
+		Client:            c.Query("client"),
 	}
 	if admin {
 		filter.Username = c.Query("username")
@@ -260,4 +261,22 @@ func GetLogsSelfStat(c *gin.Context) {
 		},
 	})
 	return
+}
+
+func GetContentLog(c *gin.Context) {
+	requestID := c.Query("request_id")
+	if requestID == "" {
+		common.ApiErrorMsg(c, "request_id is required")
+		return
+	}
+	entry, err := service.QueryContentLog(requestID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if entry == nil {
+		common.ApiErrorMsg(c, "content log not found")
+		return
+	}
+	common.ApiSuccess(c, entry)
 }

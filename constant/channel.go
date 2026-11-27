@@ -56,11 +56,15 @@ const (
 	ChannelTypeReplicate      = 56
 	ChannelTypeCodex          = 57
 	ChannelTypeAdvancedCustom = 58
-	ChannelTypeSub2API        = 59
-	ChannelTypeNewAPI         = 60
-	ChannelTypeTaskPlugin     = 61
-	ChannelTypeVLLM           = 62
-	ChannelTypeSGLang         = 63
+	ChannelTypeOpenCode       = 59
+	ChannelTypeDevEco         = 60
+	ChannelTypeWorkBuddy      = 61
+	ChannelTypeBuddyS         = 62
+	ChannelTypeSub2API        = 64
+	ChannelTypeNewAPI         = 65
+	ChannelTypeTaskPlugin     = 66
+	ChannelTypeVLLM           = 67
+	ChannelTypeSGLang         = 68
 	ChannelTypeDummy          // this one is only for count, do not add any channel after this
 
 )
@@ -127,11 +131,16 @@ var ChannelBaseURLs = []string{
 	"https://api.replicate.com",                 //56
 	"https://chatgpt.com",                       //57
 	"",                                          //58
-	"",                                          //59
-	"",                                          //60
-	"",                                          //61
-	"",                                          //62
+	"https://opencode.ai/zen",                   //59
+	"https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2", //60
+	"https://www.workbuddy.cn",                                 //61
+	"",                                                         //62
 	"",                                          //63
+	"",                                          //64
+	"",                                          //65
+	"",                                          //66
+	"",                                          //67
+	"",                                          //68
 }
 
 func GetChannelBaseURL(channelType int) string {
@@ -197,6 +206,10 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeReplicate:      "Replicate",
 	ChannelTypeCodex:          "ChatGPT Subscription (Codex)",
 	ChannelTypeAdvancedCustom: "Advanced Custom",
+	ChannelTypeOpenCode:       "OpenCode",
+	ChannelTypeDevEco:         "DevEco Code",
+	ChannelTypeWorkBuddy:      "WorkBuddy",
+	ChannelTypeBuddyS:         "BuddyS",
 	ChannelTypeSub2API:        "Sub2API",
 	ChannelTypeNewAPI:         "New API",
 	ChannelTypeTaskPlugin:     "Task Plugin",
