@@ -64,6 +64,13 @@ if [[ -z "$AT" || "$AT" == *ENOENT* || "$AT" == *"no such file"* || "$AT" == Nod
   echo "[deveco-refresh-3633] 凭证目录 $WIN_CONFIG_DIR 尚未登录（Windows 端：登录真知棒****账号后重新快照到该目录）" >&2
   exit 3
 fi
+# 隔离目录里的 jwtToken 过期/被吊销时，check 端点首行是 CHECK_FALSE，随后
+# Node 退出崩溃；tail -1 只剩断言行，会被下面误判成 "unexpected output"。
+# 这是需要人工在 Windows 端重新登录的信号，单独给出可执行的提示。
+if [[ "$RAW" == *CHECK_FALSE* ]]; then
+  echo "[deveco-refresh-3633] CHECK_FALSE：凭证目录 $WIN_CONFIG_DIR 登录态已失效（jwToken/check 不通过），渠道现用 accessToken 随时可能失效。需在 Windows 端 PowerShell 执行：\$env:DEVECO_CONFIG_DIR='$WIN_CONFIG_DIR'; deveco login（浏览器先退出其它华为账号，再用 3633 账号登录）" >&2
+  exit 3
+fi
 if [[ "$AT" == ACCOUNT_MISMATCH* ]]; then
   echo "[deveco-refresh-3633] $AT (目录已被其他账号覆盖，请在 Windows 端重新登录 3633 账号并快照)" >&2
   exit 2
