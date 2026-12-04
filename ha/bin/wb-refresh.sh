@@ -165,6 +165,13 @@ CHAT_HTTP=$(curl -sS --max-time "$UPSTREAM_MAX_TIME" -o "$TMP/chat-probe.out" -w
   -d '{"model":"auto","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":16}' || true)
 if [[ "$CHAT_HTTP" == 401 ]]; then
   finish 6 "新 accessToken 聊天端点 401（上游仍拒绝），需人工检查账号状态"
+elif [[ "$CHAT_HTTP" == 403 ]]; then
+  # 403 code=11140 "request illegal" = 账号被上游风控封禁（refresh 权限仍活着，
+  # 会骗过第 1/2 级验证，2026-12-04 ch42 wb_9227 实例），凭据轮换救不回，别写渠道
+  if grep -aq '11140' "$TMP/chat-probe.out" 2>/dev/null; then
+    finish 6 "账号被上游风控封禁（403 code=11140 request illegal），轮换凭据无法恢复，需人工申诉/换账号"
+  fi
+  finish 6 "聊天端点 403（非 11140 的其他拒绝），需人工检查账号状态"
 elif [[ "$CHAT_HTTP" == 000 || -z "$CHAT_HTTP" ]]; then
   finish 4 "聊天端点验证网络超时（token 应有效），可重试"
 fi
@@ -176,6 +183,7 @@ NEW_KEY=$(cat "$TMP/newkey.json")
 STATUS=$(docker exec spk-pg-prod psql -U spk -d new-api -t -A -c \
   "SELECT status FROM channels WHERE id=$CHANNEL_ID;" 2>/dev/null | tr -d '\r\n')
 [[ "$STATUS" == "2" ]] && finish 2 "渠道被手动禁用（status=2），需在管理页重新启用"
+[[ "$STATUS" == "3" ]] && finish 2 "渠道被自动禁用（status=3），先确认账号可用再启用"
 # 注意：ADMIN_HDR 是完整的 "Authorization: Bearer xxx" 头行，python 侧要拆开用——
 # 整串塞进 headers['Authorization'] 会变成双前缀 "Authorization: Authorization: Bearer ..."，
 # 鉴权层 200µs 快速拒绝 401（2026-12-02 排障实录）
