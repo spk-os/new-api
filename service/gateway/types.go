@@ -28,9 +28,8 @@ type GatewayYaml struct {
 	// entry applies (config order as priority). A plain single-model
 	// replacement behaves as before. See time_window.go.
 	//
-	// When this field is nil (absent from the YAML), the compiled-in defaults
-	// (DefaultModelNameMapping) apply. Set it to an empty list (`[]`) to
-	// disable mapping entirely.
+	// Absent or nil means no rule at all: the gateway never rewrites a model
+	// name it was not configured to rewrite.
 	ModelNameMapping []string `yaml:"model_name_mapping"`
 
 	// DailyTokenTiers is the global default daily token usage ladder, in W

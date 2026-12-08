@@ -58,7 +58,7 @@ func stampWindowRank(out []*Candidate, entries []timeWindowEntry, now time.Time)
 }
 
 // orderedDispatchModels returns the model list an ordered dispatch request
-// (auto/auto-free/auto-<capability> capability list, or a model alias list
+// (auto / auto-<capability> capability list, or a model alias list
 // with more than one model) resolves to, or nil when the request has no
 // ordered list. Bare models listed by tag fallback are not reported here.
 func orderedDispatchModels(profile *EffectiveProfile, requestModel string) []string {
@@ -68,10 +68,6 @@ func orderedDispatchModels(profile *EffectiveProfile, requestModel string) []str
 	switch {
 	case requestModel == "" || requestModel == "auto":
 		if list := profile.Routing.ModelCapabilities["auto"]; len(list) > 0 {
-			return list
-		}
-	case requestModel == "auto-free":
-		if list := profile.Routing.ModelCapabilities["free"]; len(list) > 0 {
 			return list
 		}
 	case strings.HasPrefix(requestModel, "auto-"):
@@ -420,19 +416,11 @@ func matchModel(m string, mg *ModelGroup, req string, p *EffectiveProfile) bool 
 		return ok
 	case req == "" || req == "auto":
 		return true
-	case req == "auto-free":
-		// "free" is a real capability key too: honor a configured
-		// modelCapabilities.free list (with "[HH-HH]" time windows) before
-		// falling back to the historical free-tag match.
-		if p != nil && p.Routing != nil && p.Routing.ModelCapabilities != nil {
-			if list, ok := p.Routing.ModelCapabilities["free"]; ok {
-				if matchCapabilityEntry(list, m, timeWindowNowFunc()) {
-					return true
-				}
-			}
-		}
-		return hasTag(mg, "free")
 	case strings.HasPrefix(req, "auto-"):
+		// Capability virtual model (auto-coding, auto-free, ...): the
+		// configured modelCapabilities list (with "[HH-HH]" time windows) is
+		// authoritative; models not on the list fall back to the tag of the
+		// same name. No capability name is special-cased.
 		capName := strings.TrimPrefix(req, "auto-")
 		if p != nil && p.Routing != nil && p.Routing.ModelCapabilities != nil {
 			if list, ok := p.Routing.ModelCapabilities[capName]; ok {
@@ -657,10 +645,12 @@ func sortByOrder(groups []*ModelGroup) []*ModelGroup {
 
 // VirtualModelNames returns the virtual model names the gateway can route —
 // derived from modelAliases keys and modelCapabilities keys (prefixed with
-// "auto-"), plus the hardcoded "auto" and "auto-free". These are not real
+// "auto-"), plus the generic "auto" entry point. These are not real
 // channel models; the strategy middleware rewrites them to a real model at
 // request time (see matchModel). Exposing them in GET /v1/models lets agents
-// discover and use the gateway's auto-routing entry points.
+// discover and use the gateway's auto-routing entry points. "auto-free" is
+// not special: it is advertised exactly when a "free" capability is
+// configured, like every other auto-<capability> name.
 //
 // The set is the union across every enabled strategy group (each merged with
 // the default group via ResolveEffectiveProfile, so default capabilities also
@@ -676,10 +666,10 @@ func VirtualModelNames() []string {
 	}
 
 	set := make(map[string]struct{})
-	// matchModel routes these two unconditionally (case req == "auto" / "auto-free"),
-	// so they are always callable virtual models when the gateway is on.
+	// matchModel routes "auto" unconditionally (case req == "auto"), so it is
+	// always a callable virtual model when the gateway is on. Every other
+	// auto-<capability> name comes from the configured capability keys.
 	set["auto"] = struct{}{}
-	set["auto-free"] = struct{}{}
 
 	for name, group := range cfg.LLMGateway {
 		if group == nil {
@@ -717,10 +707,10 @@ func VirtualModelNames() []string {
 		}
 	}
 
-	// Drop the two hardcoded entries if no group declared any routing content —
-	// otherwise we'd advertise auto/auto-free even when the gateway has no
+	// Drop the generic entry if no group declared any routing content —
+	// otherwise we'd advertise auto even when the gateway has no
 	// aliases/capabilities configured at all.
-	if len(set) <= 2 {
+	if len(set) <= 1 {
 		// keep them only when at least one alias/capability/tier was collected
 		_, hasAliasOrCap := peekRouting(cfg)
 		if !hasAliasOrCap {
@@ -738,8 +728,7 @@ func VirtualModelNames() []string {
 
 // peekRouting reports whether any enabled strategy group (merged with default)
 // declares modelAliases, modelCapabilities or tiers. Used by VirtualModelNames
-// to decide whether the hardcoded "auto"/"auto-free" entries should be
-// advertised.
+// to decide whether the generic "auto" entry should be advertised.
 func peekRouting(cfg *GatewayYaml) (string, bool) {
 	for name, group := range cfg.LLMGateway {
 		if group == nil {

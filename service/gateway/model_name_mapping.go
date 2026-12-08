@@ -9,37 +9,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// defaultModelNameMapping is the compiled-in fallback applied when the
-// operator has not declared model_name_mapping in the gateway YAML. These
-// route common Claude family prefixes to gateway-routable models so clients
-// that send Sonnet/Opus/Haiku names hit the local providers without per-
-// channel model_mapping. Override via the YAML field; set to [] to disable.
-//
-// Patterns are case-sensitive prefix matches (trailing `*`); to catch
-// lowercase variants like `claude-sonnet-*`, configure `claude-sonnet*`.
-var defaultModelNameMapping = []string{
-	"Opus*: glm-5.3",
-	"Sonnet*: ali_glm-5.2",
-	"Haiku*: auto-free-height",
-}
-
-// DefaultModelNameMapping returns a copy of the compiled-in default mapping
-// rules. Exported for introspection (admin UI / tests).
-func DefaultModelNameMapping() []string {
-	out := make([]string, len(defaultModelNameMapping))
-	copy(out, defaultModelNameMapping)
-	return out
-}
-
 // effectiveMappingRules resolves the rules to apply for the current request:
-// configured ModelNameMapping when the operator declared it (including an
-// explicit empty list to disable), otherwise the compiled-in defaults.
+// the operator's model_name_mapping list and nothing else. An absent list
+// means no rule applies — the gateway never rewrites a model name it was not
+// configured to rewrite.
 func effectiveMappingRules() []string {
 	cfg := GetConfig()
-	if cfg != nil && cfg.ModelNameMapping != nil {
-		return cfg.ModelNameMapping
+	if cfg == nil {
+		return nil
 	}
-	return defaultModelNameMapping
+	return cfg.ModelNameMapping
 }
 
 // splitMappingRule splits a "pattern: replacement" rule on the first colon

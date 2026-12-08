@@ -65,6 +65,72 @@ func TestBuildCandidates_OrderedListSurvivesDailyTier(t *testing.T) {
 	assert.Equal(t, "hw_glm-5.3", out[1].ActualModel)
 }
 
+// TestBuildCandidates_TierEnabledKeepsListedAheadOfUnlisted 保护生产形态：
+// 开启 daily_token_tiers 且列表内外模型混排时，列表外靠 tag 兜底进来的模型
+// 绝不能因为 tier 更低就抢到列表模型前面（比较器方向写反时的回归）。
+func TestBuildCandidates_TierEnabledKeepsListedAheadOfUnlisted(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	cfg := orderedChainConfig()
+	cfg.DailyTokenTiers = []float64{5000, 10000}
+	// 列表外的 free tag 兜底模型，provider order 最靠前、tier 最低。
+	cfg.Providers["fallback"] = &Provider{
+		Name: "fallback", URL: "u6", Key: "k6", Order: -1, Enabled: true,
+		Models: []*ModelGroup{
+			{Name: "free", Model: "tag-only-free", Order: 1, Enabled: true, Tags: []string{"free"}},
+		},
+	}
+	setTestConfig(t, cfg)
+	prof := ResolveEffectiveProfile("default", "", "", "")
+
+	seedDailyTierChannel(t, "qoder", 5000*10000) // 链头 tier 1
+	seedDailyTierChannel(t, "deveco", 0)         // tier 0
+	seedDailyTierChannel(t, "fallback", 0)       // tier 0
+
+	cands := BuildCandidates(prof, "auto-free", nil)
+	require.Len(t, cands, 3)
+	require.Equal(t, "qwen3.8-flash", cands[0].ActualModel, "sanity: sortCandidates 已把链头排第一")
+	require.Equal(t, -1, cands[2].GateRank, "sanity: tag 兜底模型在列表外")
+
+	out, allBroken := ApplyDailyTierScheduling(cands)
+	require.False(t, allBroken)
+	require.Len(t, out, 3)
+	assert.Equal(t, "qwen3.8-flash", out[0].ActualModel, "链头 tier 更高也必须留在第一位")
+	assert.Equal(t, "hw_glm-5.3", out[1].ActualModel)
+	assert.Equal(t, "tag-only-free", out[2].ActualModel, "列表外兜底模型必须排在所有列表模型之后")
+	assert.Equal(t, 1, out[0].DailyTier)
+	assert.Equal(t, 0, out[2].DailyTier)
+}
+
+// TestBuildCandidates_TierReordersInsideOneListRank 保护两层规则能叠加：
+// 同一列表位次内部仍按 tier 升序重排（列表优先级与 tier 调度不互相吞掉）。
+func TestBuildCandidates_TierReordersInsideOneListRank(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	cfg := orderedChainConfig()
+	cfg.DailyTokenTiers = []float64{5000, 10000}
+	// 第二个 provider 也提供链头模型（同列表位次），provider order 更靠后。
+	cfg.Providers["qoder2"] = &Provider{
+		Name: "qoder2", URL: "u7", Key: "k7", Order: 4, Enabled: true,
+		Models: []*ModelGroup{
+			{Name: "free", Model: "qwen3.8-flash", Order: 1, Enabled: true, Tags: []string{"free"}},
+		},
+	}
+	setTestConfig(t, cfg)
+	prof := ResolveEffectiveProfile("default", "", "", "")
+
+	seedDailyTierChannel(t, "qoder", 5000*10000) // tier 1
+	seedDailyTierChannel(t, "qoder2", 0)         // tier 0
+	seedDailyTierChannel(t, "deveco", 0)         // tier 0
+
+	out, allBroken := ApplyDailyTierScheduling(BuildCandidates(prof, "auto-free", nil))
+	require.False(t, allBroken)
+	require.Len(t, out, 3)
+	assert.Equal(t, "qoder2", out[0].ProviderId, "同列表位次内 tier 低者靠前")
+	assert.Equal(t, "qoder", out[1].ProviderId)
+	assert.Equal(t, "deveco", out[2].ProviderId, "下一列表位次仍排在其后")
+}
+
 // TestBuildCandidates_OrderedListTimeWindowHead 保护时间窗头选择：
 // 窗命中的条目成为链头，其余条目仍按配置顺序排在后面。
 func TestBuildCandidates_OrderedListTimeWindowHead(t *testing.T) {

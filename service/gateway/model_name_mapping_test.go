@@ -66,41 +66,30 @@ func TestMatchMapping_SkipsMalformed(t *testing.T) {
 	assert.Equal(t, "glm-5.2", repl)
 }
 
-func TestEffectiveMappingRules_DefaultsWhenUnset(t *testing.T) {
-	// cfg nil -> compiled-in defaults
+func TestEffectiveMappingRules_NoCompiledInDefaults(t *testing.T) {
+	// cfg nil -> no rule at all: nothing is compiled into the binary.
 	setTestConfig(t, nil)
-	rules := effectiveMappingRules()
-	assert.Contains(t, rules, "Opus*: glm-5.3")
-	assert.Contains(t, rules, "Sonnet*: ali_glm-5.2")
-	assert.Contains(t, rules, "Haiku*: auto-free-height")
+	assert.Empty(t, effectiveMappingRules())
 
-	// cfg present but field absent (nil) -> still defaults
+	// cfg present but field absent (nil) -> still no rule: the gateway must
+	// never rewrite a model name it was not configured to rewrite.
 	cfg := twoProviderConfig() // has no ModelNameMapping
 	setTestConfig(t, cfg)
-	rules = effectiveMappingRules()
-	assert.NotEmpty(t, rules)
-	assert.Contains(t, rules, "Sonnet*: ali_glm-5.2")
+	assert.Empty(t, effectiveMappingRules())
 }
 
-func TestEffectiveMappingRules_OperatorOverride(t *testing.T) {
+func TestEffectiveMappingRules_OperatorRulesAreAuthoritative(t *testing.T) {
 	cfg := twoProviderConfig()
 	cfg.ModelNameMapping = []string{"Foo*: bar"}
 	setTestConfig(t, cfg)
 	rules := effectiveMappingRules()
-	assert.Equal(t, []string{"Foo*: bar"}, rules, "operator rules override defaults")
+	assert.Equal(t, []string{"Foo*: bar"}, rules, "operator rules are used verbatim")
 
-	// explicit empty list -> disabled (returns empty, non-nil)
+	// explicit empty list -> disabled
 	cfg.ModelNameMapping = []string{}
 	setTestConfig(t, cfg)
 	rules = effectiveMappingRules()
 	assert.Empty(t, rules)
-}
-
-func TestDefaultModelNameMapping_IsImmutable(t *testing.T) {
-	a := DefaultModelNameMapping()
-	a[0] = "MUTATED*: x"
-	b := DefaultModelNameMapping()
-	assert.NotEqual(t, "MUTATED*: x", b[0], "caller must not mutate the package-level default")
 }
 
 // newMappingContext builds a gin context with the given JSON body and body
@@ -128,13 +117,15 @@ func bodyModel(t *testing.T, c *gin.Context) string {
 }
 
 func TestModelNameMappingMiddleware_RewritesBody(t *testing.T) {
-	// Field absent from config -> defaults apply (Sonnet* -> ali_glm-5.2).
-	setTestConfig(t, twoProviderConfig())
+	// Only configured rules rewrite; nothing is compiled in.
+	cfg := twoProviderConfig()
+	cfg.ModelNameMapping = []string{"Sonnet*: mapped-sonnet"}
+	setTestConfig(t, cfg)
 	c := newMappingContext(t, `{"model":"Sonnet-4.5","messages":[{"role":"user","content":"hi"}]}`)
 
 	ModelNameMappingMiddleware()(c)
 
-	assert.Equal(t, "ali_glm-5.2", bodyModel(t, c), "Sonnet* prefix should rewrite to ali_glm-5.2")
+	assert.Equal(t, "mapped-sonnet", bodyModel(t, c), "configured prefix rule should rewrite")
 	assert.Equal(t, "Sonnet-4.5", common.GetContextKeyString(c, constant.ContextKeyModelMappedFrom),
 		"original name preserved in trace key")
 
@@ -144,8 +135,22 @@ func TestModelNameMappingMiddleware_RewritesBody(t *testing.T) {
 	assert.Equal(t, "hi", gjson.GetBytes(bs, "messages.0.content").String())
 }
 
-func TestModelNameMappingMiddleware_HaikuMapsToVirtual(t *testing.T) {
+func TestModelNameMappingMiddleware_UnconfiguredNameUntouched(t *testing.T) {
+	// No model_name_mapping configured: a client family name must pass
+	// through untouched instead of being routed to a compiled-in model.
 	setTestConfig(t, twoProviderConfig())
+	c := newMappingContext(t, `{"model":"Haiku-flash","messages":[]}`)
+	ModelNameMappingMiddleware()(c)
+	assert.Equal(t, "Haiku-flash", bodyModel(t, c))
+	_, set := common.GetContextKey(c, constant.ContextKeyModelMappedFrom)
+	assert.False(t, set, "trace key must not be set when no rule matched")
+}
+
+func TestModelNameMappingMiddleware_MapsToVirtualModel(t *testing.T) {
+	// A configured rule may target a capability virtual model.
+	cfg := twoProviderConfig()
+	cfg.ModelNameMapping = []string{"Haiku*: auto-free-height"}
+	setTestConfig(t, cfg)
 	c := newMappingContext(t, `{"model":"Haiku-flash","messages":[]}`)
 	ModelNameMappingMiddleware()(c)
 	assert.Equal(t, "auto-free-height", bodyModel(t, c))

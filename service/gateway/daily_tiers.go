@@ -304,7 +304,9 @@ func ApplyDailyTierScheduling(cands []*Candidate) ([]*Candidate, bool) {
 	sort.SliceStable(sorted, func(i, j int) bool {
 		gi, gj := sorted[i].GateRank, sorted[j].GateRank
 		if (gi < 0) != (gj < 0) {
-			return gi < 0 // unlisted models stay behind every listed model
+			// Exactly one side is unlisted: the listed model comes first
+			// whatever its tier — the dispatch list is the admin's priority.
+			return gi >= 0
 		}
 		if gi != gj {
 			return gi < gj

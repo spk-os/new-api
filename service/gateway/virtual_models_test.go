@@ -75,9 +75,11 @@ func TestVirtualModelNames_DerivesAutoAndAliases(t *testing.T) {
 	got := VirtualModelNames()
 	require.NotNil(t, got)
 
-	// hardcoded auto / auto-free
+	// generic auto entry point
 	assert.True(t, containsStr(got, "auto"), "auto must be advertised: %v", got)
-	assert.True(t, containsStr(got, "auto-free"), "auto-free must be advertised: %v", got)
+	// auto-free is NOT special-cased: it is advertised only when a "free"
+	// capability is configured, exactly like every other auto-<capability>.
+	assert.False(t, containsStr(got, "auto-free"), "auto-free must not be advertised without a free capability: %v", got)
 	// from modelCapabilities keys (auto-<cap>)
 	assert.True(t, containsStr(got, "auto-coding"), "auto-coding: %v", got)
 	assert.True(t, containsStr(got, "auto-free-height"), "auto-free-height: %v", got)
@@ -121,9 +123,27 @@ func TestVirtualModelNames_NoRoutingContentReturnsNil(t *testing.T) {
 	}
 	setTestConfig(t, cfg)
 	withRoutingEnabled(t)
-	// No aliases/capabilities declared -> nothing to advertise (the hardcoded
-	// auto/auto-free would be misleading without any routing content).
+	// No aliases/capabilities declared -> nothing to advertise (the generic
+	// auto entry would be misleading without any routing content).
 	assert.Nil(t, VirtualModelNames())
+}
+
+// TestVirtualModelNames_AutoFreeFollowsConfiguredCapability protects the
+// "no special-cased model names" contract: auto-free shows up in /v1/models
+// exactly when a "free" capability is configured, and disappears when it is
+// not.
+func TestVirtualModelNames_AutoFreeFollowsConfiguredCapability(t *testing.T) {
+	withRoutingEnabled(t)
+
+	cfg := virtualModelConfig()
+	cfg.LLMGateway["default"].Routing.ModelCapabilities["free"] = []string{"deepseek-v4-flash-free"}
+	setTestConfig(t, cfg)
+	assert.True(t, containsStr(VirtualModelNames(), "auto-free"), "configured free capability must be advertised")
+
+	cfg = virtualModelConfig()
+	delete(cfg.LLMGateway["default"].Routing.ModelCapabilities, "free")
+	setTestConfig(t, cfg)
+	assert.False(t, containsStr(VirtualModelNames(), "auto-free"), "no free capability -> no auto-free")
 }
 
 func TestVirtualModelNames_NoConfigReturnsNil(t *testing.T) {

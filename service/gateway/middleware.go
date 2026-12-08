@@ -265,11 +265,11 @@ func pickPlanCandidate(cands []*Candidate) (picked, fallback *Candidate) {
 	return nil, fallback
 }
 
-// isVirtualModelName reports whether model is a gateway virtual model ("auto",
-// "auto-free" or any auto-<capability>), i.e. a name the strategy middleware
+// isVirtualModelName reports whether model is a gateway virtual model ("auto"
+// or any auto-<capability>), i.e. a name the strategy middleware
 // rewrites to a concrete upstream model.
 func isVirtualModelName(modelName string) bool {
-	return modelName == "auto" || modelName == "auto-free" || strings.HasPrefix(modelName, "auto-")
+	return modelName == "auto" || strings.HasPrefix(modelName, "auto-")
 }
 
 // planCoversModel reports whether plan was sized for modelName — its tier,
