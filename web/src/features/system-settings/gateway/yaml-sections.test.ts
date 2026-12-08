@@ -16,8 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { describe, expect, test } from 'vitest'
 
 import {
   applyTabEdit,
@@ -63,34 +62,34 @@ model_name_mapping:
 
 describe('yaml-sections round-trip', () => {
   test('joinYaml(splitYaml(text)) === text for a full config', () => {
-    assert.equal(joinYaml(splitYaml(SAMPLE)), SAMPLE)
+    expect(joinYaml(splitYaml(SAMPLE))).toBe(SAMPLE)
   })
 
   test('preserves comments, blank lines and indentation byte-for-byte', () => {
     const sections = splitYaml(SAMPLE)
     const llm = sections.find((s) => s.key === 'llm_gateway')
-    assert.ok(llm)
-    assert.ok(llm!.text.startsWith('# top-level comment'))
-    assert.ok(llm!.text.includes('llm_gateway:'))
+    expect(llm).toBeTruthy()
+    expect(llm?.text.startsWith('# top-level comment')).toBe(true)
+    expect(llm?.text.includes('llm_gateway:')).toBe(true)
     // leading comments attach to the first key, not dropped
-    assert.ok(sections[0].key === 'llm_gateway')
+    expect(sections[0].key).toBe('llm_gateway')
   })
 
   test('trailing comment after last key is preserved in last section', () => {
     const sections = splitYaml(SAMPLE)
-    const last = sections[sections.length - 1]
-    assert.equal(last.key, 'model_name_mapping')
-    assert.match(last.text, /# trailing comment after last key\n?$/)
-    assert.equal(joinYaml(sections), SAMPLE)
+    const last = sections.at(-1)
+    expect(last?.key).toBe('model_name_mapping')
+    expect(last?.text).toMatch(/# trailing comment after last key\n?$/)
+    expect(joinYaml(sections)).toBe(SAMPLE)
   })
 
   test('empty input yields no sections and joins to empty', () => {
-    assert.deepEqual(splitYaml(''), [])
-    assert.equal(joinYaml([]), '')
+    expect(splitYaml('')).toEqual([])
+    expect(joinYaml([])).toBe('')
   })
 
   test('round-trip identity for config missing some known keys', () => {
-    assert.equal(joinYaml(splitYaml(NO_ALARM)), NO_ALARM)
+    expect(joinYaml(splitYaml(NO_ALARM))).toBe(NO_ALARM)
   })
 })
 
@@ -105,15 +104,15 @@ describe('yaml-sections upsert', () => {
     const keys = next.map((s) => s.key)
     // alarm ranks after model_name_mapping/providers/cost in KNOWN_KEYS,
     // so it is appended at the end of the existing sections.
-    assert.deepEqual(keys, [
+    expect(keys).toEqual([
       'llm_gateway',
       'providers',
       'cost',
       'model_name_mapping',
       'alarm',
     ])
-    assert.equal(next[4].key, 'alarm')
-    assert.equal(next[4].text, 'alarm:\n  one-req-tokens: 200000\n')
+    expect(next[4].key).toBe('alarm')
+    expect(next[4].text).toBe('alarm:\n  one-req-tokens: 200000\n')
   })
 
   test('replaces text of an existing key without reordering', () => {
@@ -124,23 +123,17 @@ describe('yaml-sections upsert', () => {
       'cost:\n  ali_glm-5.2:\n    input: 1.0\n'
     )
     const cost = next.find((s) => s.key === 'cost')
-    assert.equal(cost!.text, 'cost:\n  ali_glm-5.2:\n    input: 1.0\n')
-    assert.deepEqual(
-      next.map((s) => s.key),
-      sections.map((s) => s.key)
-    )
+    expect(cost?.text).toBe('cost:\n  ali_glm-5.2:\n    input: 1.0\n')
+    expect(next.map((s) => s.key)).toEqual(sections.map((s) => s.key))
   })
 
   test('clearing a known key removes it; clearing an absent key is a no-op', () => {
     const sections = splitYaml(SAMPLE)
     const cleared = upsertSection(sections, 'alarm', '')
-    assert.ok(!cleared.some((s) => s.key === 'alarm'))
+    expect(cleared.some((s) => s.key === 'alarm')).toBe(false)
     // absent key + empty text: no change
     const noop = upsertSection(splitYaml(NO_ALARM), 'alarm', '')
-    assert.deepEqual(
-      noop.map((s) => s.key),
-      splitYaml(NO_ALARM).map((s) => s.key)
-    )
+    expect(noop.map((s) => s.key)).toEqual(splitYaml(NO_ALARM).map((s) => s.key))
   })
 })
 
@@ -149,17 +142,14 @@ describe('yaml-sections tabs', () => {
   // right after "Routing & Groups".
   test('tabDefs lists all known keys always, plus Full at the end', () => {
     const tabs = tabDefs(splitYaml(NO_ALARM))
-    assert.deepEqual(
-      tabs.map((t) => t.value),
-      [
+    expect(tabs.map((t) => t.value)).toEqual([
         'llm_gateway',
         'model_name_mapping',
         'providers',
         'cost',
         'alarm',
         '__full__',
-      ]
-    )
+      ])
   })
 
   test('tabDefs appends an Other tab when unknown top-level keys exist', () => {
@@ -167,9 +157,7 @@ describe('yaml-sections tabs', () => {
   foo: bar
 `
     const tabs = tabDefs(splitYaml(withUnknown))
-    assert.deepEqual(
-      tabs.map((t) => t.value),
-      [
+    expect(tabs.map((t) => t.value)).toEqual([
         'llm_gateway',
         'model_name_mapping',
         'providers',
@@ -177,21 +165,20 @@ describe('yaml-sections tabs', () => {
         'alarm',
         '__other__',
         '__full__',
-      ]
-    )
+      ])
   })
 
   test('tabText returns section text, empty string for absent key, joined for Full', () => {
     const sections = splitYaml(NO_ALARM)
-    assert.equal(tabText(sections, 'alarm'), '')
-    assert.ok(tabText(sections, 'cost').startsWith('cost:'))
-    assert.equal(tabText(sections, '__full__'), joinYaml(sections))
+    expect(tabText(sections, 'alarm')).toBe('')
+    expect(tabText(sections, 'cost').startsWith('cost:')).toBeTruthy()
+    expect(tabText(sections, '__full__')).toBe(joinYaml(sections))
   })
 
   test('Other tab text is the join of all unknown sections', () => {
     const text = `${NO_ALARM}custom_block:\n  foo: bar\n`
     const sections = splitYaml(text)
-    assert.equal(tabText(sections, '__other__'), 'custom_block:\n  foo: bar\n')
+    expect(tabText(sections, '__other__')).toBe('custom_block:\n  foo: bar\n')
   })
 })
 
@@ -203,8 +190,7 @@ describe('yaml-sections applyTabEdit', () => {
       'alarm',
       'alarm:\n  one-req-tokens: 200000\n'
     )
-    assert.equal(
-      next.find((s) => s.key === 'alarm')!.text,
+    expect(next.find((s) => s.key === 'alarm')?.text).toBe(
       'alarm:\n  one-req-tokens: 200000\n'
     )
   })
@@ -213,17 +199,21 @@ describe('yaml-sections applyTabEdit', () => {
     const sections = splitYaml(SAMPLE)
     const fullText = tabText(sections, '__full__')
     // typing a char at the end: round-trip identity keeps value stable
-    const next = applyTabEdit(sections, '__full__', fullText + '\n# note\n')
-    assert.equal(joinYaml(next), fullText + '\n# note\n')
+    const appended = `${fullText}\n# note\n`
+    const next = applyTabEdit(sections, '__full__', appended)
+    expect(joinYaml(next)).toBe(appended)
   })
 
   test('editing the Other tab replaces unknown sections only', () => {
     const text = `${NO_ALARM}custom_block:\n  foo: bar\n`
     const sections = splitYaml(text)
     const next = applyTabEdit(sections, '__other__', 'extra:\n  k: 1\n')
-    assert.deepEqual(
-      next.map((s) => s.key),
-      ['llm_gateway', 'providers', 'cost', 'model_name_mapping', 'extra']
-    )
+    expect(next.map((s) => s.key)).toEqual([
+      'llm_gateway',
+      'providers',
+      'cost',
+      'model_name_mapping',
+      'extra',
+    ])
   })
 })

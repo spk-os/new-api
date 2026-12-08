@@ -669,6 +669,28 @@ export function useCommonLogsColumns(
       },
       size: 160,
     })
+    // SPK 定制：客户端来源列（X-Agent-Name / User-Agent 解析结果）。
+    // 上游合并时该列曾被覆盖，勿在后续同步中删除。
+    columns.push({
+      accessorKey: 'client',
+      header: t('Client'),
+      cell: function ClientCell({ row }) {
+        const log = row.original
+        if (!isDisplayableLogType(log.type)) return null
+        const client = log.client
+        if (!client) return null
+        return (
+          <span
+            className='text-muted-foreground max-w-[120px] truncate text-xs'
+            title={client}
+          >
+            {client}
+          </span>
+        )
+      },
+      size: 120,
+      meta: { label: t('Client'), mobileHidden: true },
+    })
     columns.push(
       {
         accessorKey: 'model_name',

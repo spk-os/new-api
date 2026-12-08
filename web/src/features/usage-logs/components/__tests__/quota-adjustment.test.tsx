@@ -165,6 +165,7 @@ describe('quota adjustment log localization', () => {
         username: 'quota-user',
         token_name: '',
         model_name: '',
+        client: '',
         quota: 0,
         prompt_tokens: 0,
         completion_tokens: 0,

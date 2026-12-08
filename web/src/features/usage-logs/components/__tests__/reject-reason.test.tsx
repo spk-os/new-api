@@ -36,6 +36,7 @@ function makeLog(other: LogOtherData): UsageLog {
     username: 'user',
     token_name: 'token',
     model_name: 'gpt-test',
+    client: '',
     quota: 0,
     prompt_tokens: 0,
     completion_tokens: 0,

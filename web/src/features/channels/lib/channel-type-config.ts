@@ -164,7 +164,6 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
     id: 59,
     name: CHANNEL_TYPES[59],
     icon: 'openai',
-    defaultBaseUrl: 'https://opencode.ai/zen',
     hints: {
       key: 'Zen account key, or "public" for anonymous free tier',
       models:
@@ -176,7 +175,6 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
     id: 60,
     name: CHANNEL_TYPES[60],
     icon: 'openai',
-    defaultBaseUrl: 'https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2',
     hints: {
       key: 'Long-lived jwtToken from deveco CLI login (refreshes access token automatically), or a raw access token for short-term testing',
       models: 'Models served by DevEco Code, e.g. GLM-5.3',
@@ -188,7 +186,6 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
     id: 61,
     name: CHANNEL_TYPES[61],
     icon: 'openai',
-    defaultBaseUrl: 'https://www.workbuddy.cn',
     hints: {
       key: 'Credential JSON exported from Windows WorkBuddy: {"accessToken":"...","refreshToken":"...","uid":"...","enterpriseId":"...","domain":"..."} (refreshes access token automatically), or a raw access token for short-term testing',
       models:
@@ -201,7 +198,6 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
     id: 62,
     name: CHANNEL_TYPES[62],
     icon: 'openai',
-    defaultBaseUrl: 'http://192.168.56.1:3032/v1',
     hints: {
       key: 'Format: sk-... (static key issued by the BuddyS gateway)',
       models:
@@ -231,7 +227,6 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
     },
   },
 }
-
 /**
  * Get configuration for a channel type
  */

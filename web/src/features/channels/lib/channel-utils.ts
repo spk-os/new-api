@@ -56,7 +56,10 @@ export function getChannelTypeIcon(type: number): string {
     60: 'OpenAI', // DevEco Code
     61: 'OpenAI', // WorkBuddy
     62: 'OpenAI', // BuddyS
-    63: 'SGLang', // SGLang
+    64: 'Sub2API', // Sub2API
+    65: 'NewAPI', // New API
+    67: 'Vllm', // vLLM
+    68: 'SGLang', // SGLang
     3: 'Azure', // Azure
 
     // Anthropic
