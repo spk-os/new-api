@@ -1092,6 +1092,14 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 			return
 		}
 	}
+	// A Go task adaptor (e.g. agnes) may supply the exact client-facing
+	// submission payload. JS plugins cannot: their ParseResponse rejects
+	// clientResponse, so this branch is only reachable from built-in adaptors.
+	if outcome.Result != nil && outcome.Result.ClientResponse != nil {
+		diagnostics.present(outcome.Task, "adaptor_client_response")
+		c.JSON(http.StatusOK, outcome.Result.ClientResponse)
+		return
+	}
 	createdAt := outcome.Task.CreatedAt
 	if createdAt == 0 {
 		createdAt = outcome.Task.SubmitTime

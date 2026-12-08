@@ -189,13 +189,19 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 }
 
 // FetchTask fetch task status via /agnesapi?video_id=&model_name=
+// 轮询必须用上游 video_id（提交响应里的 video_id/id/task_id，落库在
+// PrivateData.UpstreamTaskID），不能用公开的 task_xxx ID。
 func (a *TaskAdaptor) FetchTask(baseUrl, key string, task *model.Task, proxy string) (*http.Response, error) {
-	if task == nil || task.TaskID == "" {
+	if task == nil {
+		return nil, fmt.Errorf("invalid video_id")
+	}
+	videoID := task.GetUpstreamTaskID()
+	if videoID == "" {
 		return nil, fmt.Errorf("invalid video_id")
 	}
 
 	q := url.Values{}
-	q.Set("video_id", task.TaskID)
+	q.Set("video_id", videoID)
 	modelName := task.Properties.UpstreamModelName
 	if modelName == "" {
 		modelName = task.Properties.OriginModelName

@@ -40,6 +40,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/siliconflow"
 	"github.com/QuantumNous/new-api/relay/channel/sub2api"
 	"github.com/QuantumNous/new-api/relay/channel/submodel"
+	taskagnes "github.com/QuantumNous/new-api/relay/channel/task/agnes"
 	jspluginadaptor "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/tencent"
 	"github.com/QuantumNous/new-api/relay/channel/vertex"
@@ -206,9 +207,24 @@ func TaskPlatformUnavailableError(platform constant.TaskPlatform) (string, strin
 func GetTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
 	plugin, ok := ResolveTaskPluginForPlatform(pluginruntime.DefaultRegistry.Generation(), platform)
 	if !ok {
-		return nil
+		return builtinTaskAdaptor(platform)
 	}
 	return jspluginadaptor.New(plugin)
+}
+
+// builtinTaskAdaptor serves platforms that are intentionally not migrated to
+// the JS task-plugin system. Agnes video is one: its channel is a plain
+// OpenAI-compatible channel (type 1) whose model needs /agnesapi polling with
+// video_id instead of GET /v1/videos/{id}, so it cannot reuse the sora plugin
+// and cannot declare channelType 1 (sora already claims it). The Go adaptor
+// stays authoritative until a dedicated plugin can own a non-conflicting
+// channel type.
+func builtinTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
+	switch platform {
+	case constant.TaskPlatformAgnes:
+		return &taskagnes.TaskAdaptor{}
+	}
+	return nil
 }
 
 // getTaskAdaptorForRequest preserves the exact plugin object pinned by the
@@ -241,7 +257,7 @@ func getTaskAdaptorForRequest(c *gin.Context, platform constant.TaskPlatform) (c
 	generation := pluginruntime.DefaultRegistry.Generation()
 	plugin, ok := ResolveTaskPluginForPlatform(generation, platform)
 	if !ok {
-		return platform, nil
+		return platform, builtinTaskAdaptor(platform)
 	}
 	if c != nil {
 		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{

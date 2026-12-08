@@ -97,7 +97,10 @@ func TestFetchTaskURL(t *testing.T) {
 
 	a := &TaskAdaptor{}
 	resp, err := a.FetchTask(server.URL, "sk-test", &model.Task{
-		TaskID: "video_abc",
+		TaskID: "task_public_abc",
+		PrivateData: model.TaskPrivateData{
+			UpstreamTaskID: "video_abc",
+		},
 		Properties: model.Properties{
 			UpstreamModelName: "agnes-video-2.5-flash",
 		},
@@ -107,9 +110,27 @@ func TestFetchTaskURL(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
 	assert.Equal(t, "/agnesapi", gotPath)
+	// 必须用上游 video_id 轮询，公开 task_xxx ID 上游不识别
 	assert.Equal(t, "video_abc", gotVideoID)
 	assert.Equal(t, "agnes-video-2.5-flash", gotModelName)
 	assert.Equal(t, "Bearer sk-test", gotAuth)
+}
+
+// 历史任务没有 PrivateData.UpstreamTaskID 时回退到 TaskID（旧数据 TaskID 即上游 ID）。
+func TestFetchTaskFallsBackToTaskIDWhenUpstreamIDMissing(t *testing.T) {
+	var gotVideoID string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotVideoID = r.URL.Query().Get("video_id")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"x","status":"in_progress"}`)
+	}))
+	defer server.Close()
+
+	a := &TaskAdaptor{}
+	resp, err := a.FetchTask(server.URL, "sk-test", &model.Task{TaskID: "video_legacy"}, "")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, "video_legacy", gotVideoID)
 }
 
 func newTaskRequestContext(seconds, size string) *gin.Context {

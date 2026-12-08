@@ -109,6 +109,36 @@ func TestPresentTaskSubmissionFallbackUsesPersistedPublicID(t *testing.T) {
 	}`, recorder.Body.String())
 }
 
+func TestPresentTaskSubmissionUsesAdaptorClientResponse(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	outcome := &taskSubmissionOutcome{
+		Result: &relay.TaskSubmitResult{
+			Platform:       constant.TaskPlatformAgnes,
+			UpstreamTaskID: "video_upstream",
+			ClientResponse: map[string]any{
+				"id":      "task_public",
+				"object":  "video",
+				"status":  "queued",
+				"model":   "agnes-video-2.5-flash",
+				"seconds": "4",
+			},
+		},
+		Task:      &model.Task{TaskID: "task_public", SubmitTime: 456},
+		RelayInfo: &relaycommon.RelayInfo{OriginModelName: "agnes-video-2.5-flash"},
+	}
+
+	presentTaskSubmission(c, outcome)
+
+	assert.JSONEq(t, `{
+		"id":"task_public",
+		"object":"video",
+		"status":"queued",
+		"model":"agnes-video-2.5-flash",
+		"seconds":"4"
+	}`, recorder.Body.String())
+}
+
 func TestPresentTaskSubmissionUsesHostOpenAIVideoCreateReceipt(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
