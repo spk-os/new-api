@@ -300,6 +300,9 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	if textRequest.Model == "" {
 		return nil, errors.New("field model is required")
 	}
+	if err := validateClaudeToolBlockIds(textRequest); err != nil {
+		return nil, err
+	}
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
 		return nil, errors.New("max_tokens is invalid")
 	}
@@ -309,6 +312,43 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	//}
 
 	return textRequest, nil
+}
+
+// validateClaudeToolBlockIds rejects malformed tool blocks before any channel
+// is selected: a tool_use block without an id or a tool_result block without a
+// tool_use_id cannot be paired by any upstream. Letting them through turns a
+// client data error into an upstream 400 that is billed against the channel's
+// failure counter and eventually cools the channel down (a poisoned session
+// history replays the same blocks on every request, cooling every candidate
+// channel in turn). Rejecting here returns a 400 with skip-retry: the client
+// sees the exact defect and no channel is penalized.
+func validateClaudeToolBlockIds(textRequest *dto.ClaudeRequest) error {
+	for messageIndex := range textRequest.Messages {
+		message := &textRequest.Messages[messageIndex]
+		if message.IsStringContent() {
+			continue
+		}
+		blocks, err := message.ParseContent()
+		if err != nil {
+			// Malformed content is reported by the protocol conversion later;
+			// this validation only asserts ids on the blocks that do parse.
+			continue
+		}
+		for blockIndex := range blocks {
+			block := &blocks[blockIndex]
+			switch block.Type {
+			case "tool_use":
+				if block.Id == "" {
+					return fmt.Errorf("messages[%d].content[%d]: tool_use block is missing its id", messageIndex, blockIndex)
+				}
+			case "tool_result":
+				if block.ToolUseId == "" {
+					return fmt.Errorf("messages[%d].content[%d]: tool_result block is missing its tool_use_id", messageIndex, blockIndex)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenAIRequest, error) {
