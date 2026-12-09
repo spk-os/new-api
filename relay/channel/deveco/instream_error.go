@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -42,8 +42,9 @@ const (
 // peekDevecoInStreamError 窥视 resp.Body 首部判定是否为"HTTP 200 流内错误"。
 // 命中时关闭 body 并返回 502 NewAPIError（502 在默认重试状态码范围内，且
 // 渠道自动禁用全局关闭，映射为 502 不会误 ban 渠道）；此时尚未向客户端写
-// 任何字节，重试安全。未命中时窥视过的字节经 MultiReader 原样交还，后续
-// 处理读到的流与原始字节完全一致。
+// 任何字节，重试安全。例外：过载签名 + 出站请求体 >30 万字节返回 413 +
+// skipRetry 终态拒绝（见 constant.go 判据依据）。未命中时窥视过的字节经
+// MultiReader 原样交还，后续处理读到的流与原始字节完全一致。
 func peekDevecoInStreamError(c *gin.Context, resp *http.Response) *types.NewAPIError {
 	if resp == nil || resp.Body == nil {
 		return nil
@@ -106,6 +107,20 @@ loop:
 			// accessToken 过期是 cron（deveco-refresh-*.sh，每 12h）应自动
 			// 换新的运维态；飞书告警 1h 去重，人工据此确认 cron 是否失效
 			service.AlarmDevEcoTokenExpiry(c, "流内 4016 invalid accessToken（HTTP 200 流内错误，accessToken 过期；确认 deveco-refresh cron 是否正常）")
+		}
+		// 「过载签名 + 请求体超限」两个条件同时成立才终态拒绝：只按体积硬拦会
+		// 误杀 4385 条 >30 万字节但成功的正常请求（判据依据见 constant.go）。
+		// 413 + skipRetry 让重试决策直接 stop，且 perf_metrics 把 413 归为
+		// Ignored，不把客户端自身的问题算成渠道健康度样本。
+		bodyBytes := c.GetInt64(devecoRequestBodyBytesKey)
+		if strings.Contains(errDetail, devecoOverloadedSignature) && bodyBytes > devecoBodyTooLargeBytes {
+			return types.NewOpenAIError(
+				fmt.Errorf("Request body is too largger: %s (request body %d bytes > %d bytes limit)",
+					errDetail, bodyBytes, devecoBodyTooLargeBytes),
+				ErrorCodeRequestBodyTooLarge,
+				http.StatusRequestEntityTooLarge,
+				types.ErrOptionWithSkipRetry(),
+			)
 		}
 		return types.NewOpenAIError(
 			fmt.Errorf("deveco upstream in-stream error (HTTP 200): %s", errDetail),

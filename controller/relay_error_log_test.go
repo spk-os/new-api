@@ -10,7 +10,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/deveco"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -96,4 +98,94 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	for _, key := range []string{"channel_id", "channel_name", "channel_type"} {
 		assert.NotContains(t, userOther, key)
 	}
+}
+
+// TestProcessChannelErrorSkipsFailureAccountingForBodyTooLarge 请求体过大是请求
+// 自身的问题，不是渠道的错：不得记渠道失败，否则健康渠道会被打进冷却、连累
+// 其它正常请求。对照组确认普通上游 502 的记账语义未被改动。
+func TestProcessChannelErrorSkipsFailureAccountingForBodyTooLarge(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousErrorLogEnabled := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = false
+	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLogEnabled })
+
+	const channelID = 987654
+	service.ClearChannelCooldown(channelID)
+	t.Cleanup(func() { service.ClearChannelCooldown(channelID) })
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	snapshot := types.ChannelError{
+		ChannelId:   channelID,
+		ChannelType: constant.ChannelTypeDevEco,
+		ChannelName: "deveco-test",
+	}
+
+	tooLarge := types.NewOpenAIError(
+		errors.New("Request body is too largger: code=403, message=Built-in model service is currently overloaded"),
+		deveco.ErrorCodeRequestBodyTooLarge,
+		http.StatusRequestEntityTooLarge,
+		types.ErrOptionWithSkipRetry(),
+	)
+	for i := 0; i < service.GeneralFailureThreshold+2; i++ {
+		processChannelError(ctx, snapshot, tooLarge, nil)
+	}
+	assert.False(t, service.IsChannelInCooldown(channelID), "请求体过大不得把渠道打进冷却")
+
+	service.ClearChannelCooldown(channelID)
+	upstream := types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	for i := 0; i < service.GeneralFailureThreshold; i++ {
+		processChannelError(ctx, snapshot, upstream, nil)
+	}
+	assert.True(t, service.IsChannelInCooldown(channelID), "普通上游失败仍按原阈值进冷却")
+}
+
+// TestProcessChannelErrorSkipsFailureAccountingForClientError400 上游 400 是客户端
+// 请求缺陷（上游正确拒绝了非法内容），不是渠道健康失败。中毒会话跨多轮重放同一份
+// 非法历史时，每笔 400 都记渠道失败会把健康渠道打进冷却、单渠道模型随即 503
+// （2026-12-09 事故）。对照组确认 502（服务端）与 429（限流）的冷却语义未被改动，
+// 证明豁免仅限 400。
+func TestProcessChannelErrorSkipsFailureAccountingForClientError400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousErrorLogEnabled := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = false
+	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLogEnabled })
+
+	const channelID = 987655
+	service.ClearChannelCooldown(channelID)
+	t.Cleanup(func() { service.ClearChannelCooldown(channelID) })
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	snapshot := types.ChannelError{
+		ChannelId:   channelID,
+		ChannelType: constant.ChannelTypeOpenAI,
+		ChannelName: "client-error-test",
+	}
+
+	// 模拟中毒会话反复重放：远超阈值的连续 400 不得把渠道打进冷却。
+	clientErr := types.NewOpenAIError(
+		errors.New("InvalidParameter: tool call id is empty"),
+		types.ErrorCodeInvalidRequest,
+		http.StatusBadRequest,
+		types.ErrOptionWithSkipRetry(),
+	)
+	for range service.GeneralFailureThreshold + 2 {
+		processChannelError(ctx, snapshot, clientErr, nil)
+	}
+	assert.False(t, service.IsChannelInCooldown(channelID), "上游 400 客户端缺陷不得把渠道打进冷却")
+
+	// 对照组一：普通上游 502 仍按原阈值进冷却。
+	service.ClearChannelCooldown(channelID)
+	upstream := types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	for range service.GeneralFailureThreshold {
+		processChannelError(ctx, snapshot, upstream, nil)
+	}
+	assert.True(t, service.IsChannelInCooldown(channelID), "普通上游 502 仍按原阈值进冷却")
+
+	// 对照组二：429 限流仍单次即冷却（豁免仅限 400，未误伤限流语义）。
+	service.ClearChannelCooldown(channelID)
+	rateLimited := types.NewOpenAIError(errors.New("rate limited"), types.ErrorCodeBadResponse, http.StatusTooManyRequests)
+	processChannelError(ctx, snapshot, rateLimited, nil)
+	assert.True(t, service.IsChannelInCooldown(channelID), "429 限流仍单次即冷却")
 }

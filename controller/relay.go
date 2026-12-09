@@ -19,6 +19,7 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/channel/deveco"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -334,7 +335,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// order is the admin's failover contract, not a health ranking.
 		// Every other request skips this entirely — zero change to the existing
 		// retry path.
-		if gateway.IsModelChainRequest(gwPlan) {
+		// 请求体过大是请求自身的问题，换链上下一个模型同样超限：failover 只会把
+		// 整条链的渠道各打一遍（2026-12-08 那笔 60 万字节请求重试 11 次耗时 723s）。
+		if gateway.IsModelChainRequest(gwPlan) && !deveco.IsBodyTooLargeError(newAPIError) {
 			if next, ok := gateway.NextChainCandidate(c, gwPlan, channel.Id); ok {
 				nextCh, chErr := model.CacheGetChannel(next.ChannelId)
 				if chErr == nil && nextCh != nil && nextCh.Status == common.ChannelStatusEnabled {
@@ -597,8 +600,16 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 
 func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
-	service.RecordChannelFailure(channelError.ChannelId, err.StatusCode)
-	gateway.RecordProviderFailureForChannel(c, channelError.ChannelId)
+	// 请求体过大、上游 400 都是请求自身的缺陷，不是渠道的错：记失败会把健康
+	// 渠道打进冷却，连累其它正常请求。400 尤其危险——中毒会话把同一份非法历史
+	// 跨多轮反复重放，每笔上游 400 都记一次渠道失败，5min 内连续 3 次即冷却，
+	// 单渠道模型随即 503（2026-12-09 事故）。400 表示上游正确拒绝了非法请求内容：
+	// 渠道在线、已鉴权、未被限流，不携带健康信号，故不计入冷却记账（错误仍照常
+	// 记日志）。401/402/403/429/5xx 仍按原规则（鉴权禁用、限流/配额/服务端冷却）。
+	if err.StatusCode != http.StatusBadRequest && !deveco.IsBodyTooLargeError(err) {
+		service.RecordChannelFailure(channelError.ChannelId, err.StatusCode)
+		gateway.RecordProviderFailureForChannel(c, channelError.ChannelId)
+	}
 	// Quota exhaustion is unrecoverable for this provider until the quota
 	// cycle resets — cool it down immediately (both provider-level for the
 	// gateway plan and channel-level for native channel selection) instead

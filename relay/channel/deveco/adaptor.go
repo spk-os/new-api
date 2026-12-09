@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -35,6 +36,16 @@ type Adaptor struct {
 // DoApiRequest，导致本类型的 GetRequestURL / SetupRequestHeader 覆盖被
 // 绕过（deveco 的 URL 改写与头注入全部失效）。传 a 自身以恢复动态派发。
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+	// 记录本次尝试的出站 body 字节数，供 DoResponse 阶段的"过载 + 请求体过大"
+	// 判定使用（DoRequest 与 DoResponse 之间无参数通道，只能经 context 传递）。
+	// 所有 handler 的出站 body 都是 common.ReplayableBody（NewOutboundJSONBody /
+	// NewReplayableBodyReader），Size() 零拷贝可得；取不到尺寸时写 0，避免上一
+	// 次尝试的残值让本次误判超限。
+	if sized, ok := requestBody.(common.ReplayableBody); ok {
+		c.Set(devecoRequestBodyBytesKey, sized.Size())
+	} else {
+		c.Set(devecoRequestBodyBytesKey, int64(0))
+	}
 	return channel.DoApiRequest(a, c, info, requestBody)
 }
 

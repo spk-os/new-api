@@ -11,6 +11,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -182,4 +187,140 @@ func TestDoResponseOverrideReturnsInStreamError(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Nil(t, usage)
 	assert.Contains(t, apiErr.Error(), "invalid accessToken")
+}
+
+// devecoOverloaded403Stream 真实形态（2026-12-08 内容日志原样回放）：
+// id: 0 / 空 data: 行 / event: error / data: {"error":{...,"code":"403"}}。
+const devecoOverloaded403Stream = "id: 0\n" +
+	"data: \n" +
+	"event: error\n" +
+	"data: {\"error\":{\"message\":\"Built-in model service is currently overloaded. Please retry later or set up a custom model.\",\"type\":\"ModelServiceRateLimit\",\"code\":\"403\"}}\n" +
+	"\n"
+
+// TestPeekOverloadedWithOversizedBodyFailsFast 锁定合取判据的正例：过载签名 +
+// 出站请求体 >30 万字节 → 413 终态拒绝、不重试，日志短语为 Request body is too largger。
+func TestPeekOverloadedWithOversizedBodyFailsFast(t *testing.T) {
+	resp, closed := devecoPeekTestResponse(t, devecoOverloaded403Stream, "text/event-stream")
+	c := devecoPeekTestContext(t)
+	c.Set(devecoRequestBodyBytesKey, int64(609582)) // 生产那笔请求的实际出站字节数
+
+	apiErr := peekDevecoInStreamError(c, resp)
+
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
+	assert.Equal(t, ErrorCodeRequestBodyTooLarge, apiErr.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(apiErr), "请求体过大必须不重试")
+	assert.True(t, IsBodyTooLargeError(apiErr))
+	assert.Contains(t, apiErr.Error(), "Request body is too largger")
+	assert.Contains(t, apiErr.Error(), "609582")
+	assert.Contains(t, apiErr.Error(), devecoOverloadedSignature)
+	// 落库的 content 取自脱敏后的消息，短语与字节数都不能被脱敏吃掉
+	assert.Contains(t, apiErr.MaskSensitiveErrorWithStatusCode(), "Request body is too largger")
+	assert.Equal(t, 1, *closed, "error path must close the upstream body")
+}
+
+// TestPeekOverloadedBodySizeBoundary 阈值严格大于：等于 30 万不算超限。
+func TestPeekOverloadedBodySizeBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		size         int64
+		wantFastFail bool
+	}{
+		{devecoBodyTooLargeBytes - 1, false},
+		{devecoBodyTooLargeBytes, false},
+		{devecoBodyTooLargeBytes + 1, true},
+	} {
+		t.Run(strconv.FormatInt(tc.size, 10), func(t *testing.T) {
+			resp, _ := devecoPeekTestResponse(t, devecoOverloaded403Stream, "text/event-stream")
+			c := devecoPeekTestContext(t)
+			c.Set(devecoRequestBodyBytesKey, tc.size)
+
+			apiErr := peekDevecoInStreamError(c, resp)
+
+			require.NotNil(t, apiErr)
+			assert.Equal(t, tc.wantFastFail, IsBodyTooLargeError(apiErr))
+			assert.Equal(t, tc.wantFastFail, types.IsSkipRetryError(apiErr))
+			if tc.wantFastFail {
+				assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
+			} else {
+				assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			}
+		})
+	}
+}
+
+// TestPeekOverloadedWithUnknownBodySizeStaysRetryable 取不到出站尺寸时退回原有
+// 502 可重试路径，不单凭过载签名就终态拒绝。
+func TestPeekOverloadedWithUnknownBodySizeStaysRetryable(t *testing.T) {
+	resp, _ := devecoPeekTestResponse(t, devecoOverloaded403Stream, "text/event-stream")
+
+	apiErr := peekDevecoInStreamError(devecoPeekTestContext(t), resp)
+
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+	assert.False(t, types.IsSkipRetryError(apiErr))
+	assert.False(t, IsBodyTooLargeError(apiErr))
+}
+
+// TestPeekOtherInStreamErrorsUnaffectedByOversizedBody 4016 与 busy-403 即使
+// 请求体超限也保持原有 502 可重试语义——它们不是请求体大小的问题。
+func TestPeekOtherInStreamErrorsUnaffectedByOversizedBody(t *testing.T) {
+	for _, body := range []string{
+		"{\"errorCode\":4016,\"errorMsg\":\"invalid accessToken.\",\"session\":{}}",
+		devecoBusy403Stream,
+	} {
+		resp, _ := devecoPeekTestResponse(t, body, "text/event-stream")
+		c := devecoPeekTestContext(t)
+		c.Set(devecoRequestBodyBytesKey, int64(609582))
+
+		apiErr := peekDevecoInStreamError(c, resp)
+
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+		assert.False(t, types.IsSkipRetryError(apiErr))
+		assert.False(t, IsBodyTooLargeError(apiErr))
+	}
+}
+
+// TestDoRequestRecordsOutboundBodyBytes 锁定尺寸接线：DoRequest 把出站 body 的
+// 字节数写进 context，DoResponse 阶段才判得到；取不到尺寸时写 0 而非留残值。
+func TestDoRequestRecordsOutboundBodyBytes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(devecoNonStreamNormal))
+	}))
+	t.Cleanup(server.Close)
+	service.InitHttpClient()
+	gin.SetMode(gin.TestMode)
+
+	payload := `{"model":"GLM-5.3","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	// 非 JWT 形态的 key 直接透传，测试无需打刷新端点
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "deveco-static-access-test"},
+		RelayMode:   relayconstant.RelayModeChatCompletions,
+	}
+	adaptor := &Adaptor{}
+
+	body, closer, err := relaycommon.NewOutboundJSONBody([]byte(payload))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = closer.Close() })
+
+	c := devecoPeekTestContext(t)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	resp, err := adaptor.DoRequest(c, info, body)
+	require.NoError(t, err)
+	httpResp, ok := resp.(*http.Response)
+	require.True(t, ok)
+	t.Cleanup(func() { _ = httpResp.Body.Close() })
+	assert.Equal(t, int64(len(payload)), c.GetInt64(devecoRequestBodyBytesKey))
+
+	// 非 ReplayableBody（尺寸未知）必须落 0，不能沿用上一次尝试的字节数
+	plain := devecoPeekTestContext(t)
+	plain.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	plain.Set(devecoRequestBodyBytesKey, int64(609582))
+	resp2, err := adaptor.DoRequest(plain, info, strings.NewReader(payload))
+	require.NoError(t, err)
+	httpResp2, ok := resp2.(*http.Response)
+	require.True(t, ok)
+	t.Cleanup(func() { _ = httpResp2.Body.Close() })
+	assert.Equal(t, int64(0), plain.GetInt64(devecoRequestBodyBytesKey))
 }
