@@ -2,7 +2,7 @@
 # wb 渠道（type 61, www.workbuddy.cn）凭据恢复：优先 buddy-switch 账号库，回落 WorkBuddy 客户端
 #
 # 用法：
-#   bash ha/bin/wb-refresh.sh <34|35|41|42|wb_3633|wb_7306|wb_6506|wb_9227> [--verify-gateway]
+#   bash ha/bin/wb-refresh.sh <34|35|41|42|44|wb_3633|wb_7306|wb_6506|wb_9227|wb_8873> [--verify-gateway]
 #
 # 背景（2026-12-02 第三次集体复发）：
 #   WorkBuddy 客户端升级/重登会吊销网关存的整族 token（12153 invalid_grant）。
@@ -45,14 +45,15 @@ UPSTREAM_MAX_TIME=60
 INPUT=${1:-}
 VERIFY_GATEWAY=0
 [[ "${2:-}" == "--verify-gateway" ]] && VERIFY_GATEWAY=1
-[[ -z "$INPUT" ]] && { echo "用法：bash ha/bin/wb-refresh.sh <34|35|41|42|wb_3633|wb_7306|wb_6506|wb_9227> [--verify-gateway]" >&2; exit 64; }
+[[ -z "$INPUT" ]] && { echo "用法：bash ha/bin/wb-refresh.sh <34|35|41|42|44|wb_3633|wb_7306|wb_6506|wb_9227|wb_8873> [--verify-gateway]" >&2; exit 64; }
 
 case "$INPUT" in
   34|wb_3633) CHANNEL_ID=34; PROVIDER=wb_3633; UID_WB='6e43df36-068c-4e2b-bf5c-b939ad17bbc5';;
   35|wb_7306) CHANNEL_ID=35; PROVIDER=wb_7306; UID_WB='0d88ac13-caeb-45b8-8cf9-57cb2a4a0d6e';;
   41|wb_6506) CHANNEL_ID=41; PROVIDER=wb_6506; UID_WB='669e856e-10e3-4c23-b242-5dab2558e1ec';;
   42|wb_9227) CHANNEL_ID=42; PROVIDER=wb_9227; UID_WB='ced4877c-64d0-45a9-bc4e-f8ddd479188a';;
-  *) echo "[wb-refresh] 无法识别渠道 '$INPUT'（支持 34/35/41/42 或 wb_3633/7306/6506/9227）" >&2; exit 64;;
+  44|wb_8873) CHANNEL_ID=44; PROVIDER=wb_8873; UID_WB='c6bd7025-66a1-4847-9eca-e912213da3c6';;
+  *) echo "[wb-refresh] 无法识别渠道 '$INPUT'（支持 34/35/41/42/44 或 wb_3633/7306/6506/9227/8873）" >&2; exit 64;;
 esac
 
 TMP=$(mktemp -d /tmp/wb-refresh.XXXXXX)

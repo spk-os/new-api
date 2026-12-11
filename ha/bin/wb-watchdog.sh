@@ -83,7 +83,7 @@ alert() {
 
 # 渠道 ID → 名称（wb-refresh.sh 同一映射；9227 被风控封禁已手动禁用，仍在表内：
 # status=2 时跳过，重新启用后自动纳入看护）
-wb_name() { case "$1" in 34) echo wb_3633;; 35) echo wb_7306;; 41) echo wb_6506;; 42) echo wb_9227;; *) echo "";; esac; }
+wb_name() { case "$1" in 34) echo wb_3633;; 35) echo wb_7306;; 41) echo wb_6506;; 42) echo wb_9227;; 44) echo wb_8873;; *) echo "";; esac; }
 has_backoff() { [[ -f "$LOG_DIR/wb-watchdog.$1.backoff" ]]; }
 backoff_sec() { cat "$LOG_DIR/wb-watchdog.$1.backoff.sec" 2>/dev/null || echo "$BACKOFF_SEC"; }
 
