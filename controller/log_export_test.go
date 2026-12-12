@@ -214,6 +214,52 @@ func TestLogExportRules(t *testing.T) {
 	})
 }
 
+// TestLogFilterSessionQueryWiring verifies the `session` query parameter is
+// read by logFilterFromQuery for every shared entry point (list + export).
+func TestLogFilterSessionQueryWiring(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&model.Log{
+		UserId: 1, CreatedAt: now, Type: model.LogTypeConsume, ModelName: "m",
+		RequestId: "sess-1", SessionId: "sid-111", SessionTitle: "newapi-upstream-merge",
+	}).Error)
+	require.NoError(t, db.Create(&model.Log{
+		UserId: 1, CreatedAt: now - 1, Type: model.LogTypeConsume, ModelName: "m",
+		RequestId: "sess-2", SessionId: "sid-222", SessionTitle: "unrelated",
+	}).Error)
+
+	t.Run("filter is populated from query", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/log/?session=upstream-merge", nil)
+		filter := logFilterFromQuery(ctx, true)
+		assert.Equal(t, "upstream-merge", filter.Session)
+	})
+
+	t.Run("list filters by session keyword", func(t *testing.T) {
+		query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d&session=%s", now-3600, now+60, "upstream-merge")
+		listed := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, query)[0]
+		require.Equal(t, true, listed["success"])
+		data := listed["data"].(map[string]any)
+		assert.EqualValues(t, 1, data["total"])
+		items := data["items"].([]any)
+		row := items[0].(map[string]any)
+		assert.Equal(t, "sid-111", row["session_id"])
+		assert.Equal(t, "newapi-upstream-merge", row["session_title"])
+	})
+
+	t.Run("export filters by session keyword", func(t *testing.T) {
+		query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d&session=%s", now-3600, now+60, "sid-222")
+		exported := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, query)
+		require.Len(t, exported, 2)
+		assert.Equal(t, "sess-2", exported[0]["request_id"])
+		assert.Equal(t, true, exported[1]["success"])
+	})
+}
+
 func TestAcquireLogExportLock(t *testing.T) {
 	for _, useRedis := range []bool{false, true} {
 		t.Run(fmt.Sprintf("redis=%v", useRedis), func(t *testing.T) {

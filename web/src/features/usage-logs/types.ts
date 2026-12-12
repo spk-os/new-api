@@ -56,6 +56,7 @@ export interface CommonLogFilters extends CommonFilters {
   requestId?: string
   upstreamRequestId?: string
   client?: string
+  session?: string
 }
 
 /**
@@ -458,6 +459,7 @@ export interface GetLogsParams {
   request_id?: string
   upstream_request_id?: string
   client?: string
+  session?: string
 }
 
 export interface GetLogsResponse {

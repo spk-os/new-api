@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -54,6 +55,121 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 	return input, nil
 }
 
+// claudeSessionCtxKey 保存 Claude Code 会话身份（由 service 的中间件写入
+// gin.Context），落库入口读取。与 constant.ContextKey 不同层：model 层不需要
+// key 的类型语义，保持与 LoopClientCtxKey 一致的字符串常量风格。
+const (
+	claudeSessionIdCtxKey    = "_claude_session_id"
+	claudeSessionTitleCtxKey = "_claude_session_title"
+
+	// sessionIdMaxBytes matches the varchar(64) column on logs.session_id.
+	sessionIdMaxBytes = 64
+
+	// sessionTitleMaxRunes matches the varchar(255) column on
+	// logs.session_title. Titles are truncated in the middleware
+	// (service/claude_session.go), but the invariant is re-applied here so
+	// any future path writing the title directly to the ctx can never
+	// overflow the column and drop the whole log row.
+	sessionTitleMaxRunes = 255
+)
+
+// truncateSessionIdBytes caps a session id at maxBytes bytes without splitting
+// a multi-byte rune, so the result stays valid UTF-8 and fits the varchar(64)
+// column. Session ids are ASCII UUID-ish values in practice; the rune-safe
+// byte cap only matters for adversarial multi-byte input.
+func truncateSessionIdBytes(value string, maxBytes int) string {
+	if len(value) <= maxBytes {
+		return value
+	}
+	cut := value[:maxBytes]
+	// Back off while the cut splits a multi-byte rune: DecodeLastRuneInString
+	// reports (RuneError, 1) for an invalid trailing byte. A correctly encoded
+	// U+FFFD has size 3 and is kept.
+	for len(cut) > 0 {
+		r, size := utf8.DecodeLastRuneInString(cut)
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		cut = cut[:len(cut)-1]
+	}
+	return cut
+}
+
+// SessionIdFromGin returns the Claude session id for the request, preferring
+// the middleware-resolved value and falling back to the request headers. The
+// id is truncated to the varchar(64) column width so an oversized
+// client-controlled header can never make the consume/error log insert fail
+// (which would silently drop the whole log row); the truncated value is what
+// gets stored and what the middleware uses for file/cache lookups.
+//
+// The order of the two guards matters: the byte cap first fixes a cut landing
+// inside a multi-byte rune; the UTF-8 validity check then catches input that
+// was invalid to begin with (Go's HTTP layer preserves such header bytes
+// verbatim, and PostgreSQL rejects them on insert with "invalid byte
+// sequence", which would drop the whole log row). An invalid value is dropped
+// to the empty string rather than sanitized in place: a rewritten value would
+// be stored garbled and disagree with what the client can query back.
+func SessionIdFromGin(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	sessionId := c.GetString(claudeSessionIdCtxKey)
+	if sessionId == "" {
+		sessionId = extractSessionIdFromHeaders(c)
+	}
+	sessionId = truncateSessionIdBytes(sessionId, sessionIdMaxBytes)
+	if !utf8.ValidString(sessionId) {
+		common.SysLog(common.LogText("discard non-utf8 claude session id from request"))
+		return ""
+	}
+	return sessionId
+}
+
+// claudeSessionIdHeaders intentionally duplicates the header list of
+// ExtractSessionId in service/gateway/session_balance.go: importing
+// service/gateway from model would create an import cycle, so the two header
+// names and their priority order must be kept in sync by hand;
+// TestSessionIdHeaderOrderMatchesGateway pins the order on this side.
+var claudeSessionIdHeaders = []string{
+	"X-Claude-Code-Session-Id",
+	"X-Session-Id",
+	"Session-Id",
+}
+
+func extractSessionIdFromHeaders(c *gin.Context) string {
+	for _, h := range claudeSessionIdHeaders {
+		if v := strings.TrimSpace(c.GetHeader(h)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// truncateSessionTitleRunes caps a session title at sessionTitleMaxRunes
+// runes, matching the rune-level semantics of truncateRunes in
+// service/claude_session.go. The middleware already truncates before writing
+// the ctx value, so this is an idempotent no-op on the current production
+// path; it only defends future callers that set the title without truncating.
+// model cannot import service (import cycle), hence this package-local helper.
+func truncateSessionTitleRunes(value string) string {
+	runes := []rune(value)
+	if len(runes) <= sessionTitleMaxRunes {
+		return value
+	}
+	return string(runes[:sessionTitleMaxRunes])
+}
+
+// sessionFieldsFromGin reads the middleware-resolved Claude session identity
+// (id and title) for a consume/error log row. Missing values stay empty. The
+// title is defensively re-truncated to the varchar(255) column width so an
+// untruncated title can never overflow the column and silently drop the row.
+func sessionFieldsFromGin(c *gin.Context) (string, string) {
+	if c == nil {
+		return "", ""
+	}
+	return SessionIdFromGin(c), truncateSessionTitleRunes(c.GetString(claudeSessionTitleCtxKey))
+}
+
 type Log struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
@@ -76,6 +192,8 @@ type Log struct {
 	Client            string `json:"client" gorm:"index;type:varchar(128);default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
+	SessionId         string `json:"session_id" gorm:"type:varchar(64);index:idx_logs_session_id;default:''"`
+	SessionTitle      string `json:"session_title" gorm:"type:varchar(255);default:''"`
 	Other             string `json:"other"`
 }
 
@@ -282,6 +400,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
+	sessionId, sessionTitle := sessionFieldsFromGin(c)
 	otherStr := other.JSONString()
 	// 判断是否需要记录 IP
 	needRecordIp := false
@@ -314,6 +433,8 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		}(),
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
+		SessionId:         sessionId,
+		SessionTitle:      sessionTitle,
 		Other:             otherStr,
 	}
 	err := createLog(log)
@@ -323,12 +444,12 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 }
 
 type RecordConsumeLogParams struct {
-	ChannelId        int                    `json:"channel_id"`
-	PromptTokens     int                    `json:"prompt_tokens"`
-	CompletionTokens int                    `json:"completion_tokens"`
-	CacheTokens      int                    `json:"cache_tokens"`
-	ModelName        string                 `json:"model_name"`
-	TokenName        string                 `json:"token_name"`
+	ChannelId        int               `json:"channel_id"`
+	PromptTokens     int               `json:"prompt_tokens"`
+	CompletionTokens int               `json:"completion_tokens"`
+	CacheTokens      int               `json:"cache_tokens"`
+	ModelName        string            `json:"model_name"`
+	TokenName        string            `json:"token_name"`
 	Quota            int               `json:"quota"`
 	Content          []*common.Message `json:"content"`
 	TokenId          int               `json:"token_id"`
@@ -413,6 +534,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	// detection (service package) reuses the exact same identity without
 	// re-deriving it or creating a model→service dependency.
 	c.Set(LoopClientCtxKey, client)
+	sessionId, sessionTitle := sessionFieldsFromGin(c)
 	log := &Log{
 		UserId:           userId,
 		Username:         username,
@@ -438,6 +560,8 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		Client:            client,
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
+		SessionId:         sessionId,
+		SessionTitle:      sessionTitle,
 		Other:             otherStr,
 	}
 	err := createLog(log)
@@ -543,6 +667,56 @@ type LogFilter struct {
 	RequestId         string
 	UpstreamRequestId string
 	Client            string
+	Session           string
+}
+
+// buildLogFuzzyLikeCondition builds an auto-fuzzy (contains) LIKE condition for
+// a user keyword: the whole input is one literal keyword matched as a
+// substring, so every `%`, `_`, `!` (and `\` on ClickHouse) the user typed is a
+// literal, never a wildcard. Escaping is done here instead of reusing
+// sanitizeLikePattern / sanitizeClickHouseLikePattern: their validateLikePattern
+// enforces wildcard semantics (at most 2 `%`, no `%%`) that contradict treating
+// the whole input as one literal. Only the length rule survives: the keyword
+// with the (literal) `%` removed must still be at least 2 characters.
+func buildLogFuzzyLikeCondition(column string, keyword string) (string, string, error) {
+	if len(strings.ReplaceAll(keyword, "%", "")) < 2 {
+		return "", "", common.NewMessage("Fuzzy search keywords must be at least 2 characters long")
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		// ClickHouse LIKE uses \ as the escape character: \, _ and % must all be
+		// escaped, then the whole literal is wrapped in % wildcards.
+		pattern := strings.ReplaceAll(keyword, `\`, `\\`)
+		pattern = strings.ReplaceAll(pattern, `_`, `\_`)
+		pattern = strings.ReplaceAll(pattern, `%`, `\%`)
+		return column + " LIKE ?", "%" + pattern + "%", nil
+	}
+
+	// ! is the ESCAPE character (avoids MySQL string-level \ handling):
+	// escape ! itself, then _ and %, then wrap the literal in % wildcards.
+	pattern := strings.ReplaceAll(keyword, `!`, `!!`)
+	pattern = strings.ReplaceAll(pattern, `_`, `!_`)
+	pattern = strings.ReplaceAll(pattern, `%`, `!%`)
+	return column + " LIKE ? ESCAPE '!'", "%" + pattern + "%", nil
+}
+
+// applySessionLogFilter matches the session keyword against both the session
+// title and the session id with one auto-fuzzy condition each. columnPrefix is
+// "logs." for alias-qualified queries (LogFilter.apply) and "" for queries
+// built on the bare "logs" table (SumUsedQuota); the escaping logic lives only
+// in buildLogFuzzyLikeCondition, never duplicated at the call sites.
+func applySessionLogFilter(tx *gorm.DB, columnPrefix string, session string) (*gorm.DB, error) {
+	if session == "" {
+		return tx, nil
+	}
+	titleCondition, titlePattern, err := buildLogFuzzyLikeCondition(columnPrefix+"session_title", session)
+	if err != nil {
+		return nil, err
+	}
+	idCondition, idPattern, err := buildLogFuzzyLikeCondition(columnPrefix+"session_id", session)
+	if err != nil {
+		return nil, err
+	}
+	return tx.Where("("+titleCondition+" OR "+idCondition+")", titlePattern, idPattern), nil
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -578,6 +752,9 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
 	}
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.client", f.Client); err != nil {
+		return nil, err
+	}
+	if tx, err = applySessionLogFilter(tx, "logs.", f.Session); err != nil {
 		return nil, err
 	}
 	return tx, nil
@@ -746,7 +923,7 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, session string) (stat Stat, err error) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
@@ -781,6 +958,14 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	if group != "" {
 		tx = tx.Where(logGroupCol+" = ?", group)
 		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
+	}
+	// 与列表口径一致：session 关键词同时匹配标题与 id（SumUsedQuota 的两条
+	// 查询以裸 "logs" 表构建，无别名前缀）。
+	if tx, err = applySessionLogFilter(tx, "", session); err != nil {
+		return stat, err
+	}
+	if rpmTpmQuery, err = applySessionLogFilter(rpmTpmQuery, "", session); err != nil {
+		return stat, err
 	}
 
 	tx = tx.Where("type = ?", LogTypeConsume)

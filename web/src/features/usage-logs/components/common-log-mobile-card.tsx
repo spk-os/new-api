@@ -49,6 +49,7 @@ type FieldName =
   | 'channel'
   | 'token'
   | 'group'
+  | 'session'
   | 'time'
 type LogField = {
   label: string
@@ -116,13 +117,18 @@ export function CommonLogMobileCard<TData>(props: {
       visible: displayable && props.cells.has('token_name') && !!group,
       sensitive: true,
     },
+    session: {
+      label: t('Session'),
+      value: [log.session_title, log.session_id].filter(Boolean).join('\n'),
+      visible: displayable && (!!log.session_title || !!log.session_id),
+    },
   }
   const selected = selectedField ? fields[selectedField] : undefined
   const activeField =
     selected?.visible && (!selected.sensitive || context.sensitiveVisible)
       ? selected
       : undefined
-  const metadata: FieldName[] = ['user', 'channel', 'token', 'group']
+  const metadata: FieldName[] = ['user', 'channel', 'token', 'group', 'session']
   const visibleMetadata = metadata.filter((id) => fields[id].visible)
   const costCell = props.cells.get('quota')
   const contentCell = props.cells.get('content')

@@ -201,6 +201,8 @@ export function buildApiParams(config: {
       ? { upstream_request_id: String(searchParams.upstreamRequestId) }
       : {}),
     ...(searchParams.client ? { client: String(searchParams.client) } : {}),
+    // 会话过滤：原样透传用户输入，后端自动做模糊匹配，前端不加 %。
+    ...(searchParams.session ? { session: String(searchParams.session) } : {}),
     ...buildTimeRangeParams(searchParams, false),
   }
 
@@ -230,6 +232,9 @@ export function buildApiParams(config: {
           break
         case 'client':
           params.client = String(value)
+          break
+        case 'session':
+          params.session = String(value)
           break
       }
     })

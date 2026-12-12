@@ -212,6 +212,7 @@ func main() {
 
 	registerContentCaptureMiddleware(server)
 	registerGatewayMiddleware(server)
+	server.Use(service.ClaudeSessionMiddleware())
 
 	InjectUmamiAnalytics()
 	InjectGoogleAnalytics()

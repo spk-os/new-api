@@ -50,6 +50,7 @@ export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
     t('Duration'),
     t('IP'),
     t('Request ID'),
+    t('Session'),
     t('Details'),
   ]
 }
@@ -90,6 +91,7 @@ export function getLogCsvRow(
     isTimingLogType(log.type) ? `${log.use_time ?? 0}s` : '',
     log.ip ?? '',
     log.request_id ?? '',
+    [log.session_title, log.session_id].filter(Boolean).join('\n'),
     renderLogContent(other, t) ?? log.content ?? '',
   ]
 }

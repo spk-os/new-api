@@ -178,6 +178,8 @@ describe('quota adjustment log localization', () => {
         ip: '',
         request_id: 'quota-request',
         upstream_request_id: '',
+        session_id: '',
+        session_title: '',
         other: JSON.stringify({
           op: { action: scenario.action, params: scenario.params },
         }),

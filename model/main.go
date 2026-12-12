@@ -416,7 +416,53 @@ func migrateClickHouseLogDB() error {
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL(ttlDays)).Error; err != nil {
 		return err
 	}
+	// CREATE TABLE IF NOT EXISTS never adds columns to a table that already
+	// exists, so a pre-existing ClickHouse logs table lacks the newer
+	// client/session_id/session_title columns while GORM still inserts them,
+	// which would break every new log row (unknown column). Which columns to
+	// ALTER is decided by the pure clickHouseLogEnsureColumnsSQL below; the
+	// existence check queries system.columns, which is safe on every
+	// ClickHouse version, unlike `ADD COLUMN IF NOT EXISTS` (needs >= 21.x).
+	// ALTER TABLE ... ADD COLUMN is a synchronous metadata operation (not an
+	// async mutation), so the columns are usable immediately after the call.
+	existing, err := clickHouseLogExistingColumns()
+	if err != nil {
+		return err
+	}
+	for _, statement := range clickHouseLogEnsureColumnsSQL(existing) {
+		if err := LOG_DB.Exec(statement).Error; err != nil {
+			return err
+		}
+	}
 	return syncClickHouseLogTTL(ttlDays)
+}
+
+// clickHouseLogEnsureColumnsSQL returns the idempotent ADD COLUMN statements
+// for the log columns added after the first ClickHouse create-table version
+// (fixed order), skipping the ones already present. Pure so the "column
+// already exists sends no ALTER" branch is unit-testable without a live
+// ClickHouse instance.
+func clickHouseLogEnsureColumnsSQL(existing map[string]bool) []string {
+	statements := make([]string, 0, 3)
+	for _, column := range []string{"client", "session_id", "session_title"} {
+		if existing[column] {
+			continue
+		}
+		statements = append(statements, "ALTER TABLE logs ADD COLUMN "+column+" String DEFAULT ''")
+	}
+	return statements
+}
+
+func clickHouseLogExistingColumns() (map[string]bool, error) {
+	var names []string
+	if err := LOG_DB.Raw("SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 'logs'").Scan(&names).Error; err != nil {
+		return nil, err
+	}
+	existing := make(map[string]bool, len(names))
+	for _, name := range names {
+		existing[name] = true
+	}
+	return existing, nil
 }
 
 func clickHouseLogTTLDays() int {
@@ -462,8 +508,11 @@ CREATE TABLE IF NOT EXISTS logs (
 	token_id Int32 DEFAULT 0,
 	`+"`group`"+` String DEFAULT '',
 	ip String DEFAULT '',
+	client String DEFAULT '',
 	request_id String DEFAULT '',
 	upstream_request_id String DEFAULT '',
+	session_id String DEFAULT '',
+	session_title String DEFAULT '',
 	other String DEFAULT ''
 )
 ENGINE = MergeTree()

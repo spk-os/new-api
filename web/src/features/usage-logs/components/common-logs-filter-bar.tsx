@@ -100,6 +100,7 @@ function buildSearchSourceKey(values: {
   requestId?: unknown
   upstreamRequestId?: unknown
   client?: unknown
+  session?: unknown
   type?: unknown
 }) {
   return [
@@ -113,6 +114,7 @@ function buildSearchSourceKey(values: {
     values.requestId,
     values.upstreamRequestId,
     values.client,
+    values.session,
     Array.isArray(values.type) ? values.type.join(',') : values.type,
   ]
     .map((value) => String(value ?? ''))
@@ -166,6 +168,7 @@ export function CommonLogsFilterBar<TData>(
       requestId: searchParams.requestId,
       upstreamRequestId: searchParams.upstreamRequestId,
       client: searchParams.client,
+      session: searchParams.session,
       type: searchParams.type,
     }
     const filters: CommonLogFilters = {
@@ -181,6 +184,7 @@ export function CommonLogsFilterBar<TData>(
       requestId: searchParams.requestId || undefined,
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
       client: searchParams.client || undefined,
+      session: searchParams.session || undefined,
     }
     return {
       sourceKey: buildSearchSourceKey(sourceValues),
@@ -198,6 +202,7 @@ export function CommonLogsFilterBar<TData>(
     searchParams.requestId,
     searchParams.upstreamRequestId,
     searchParams.client,
+    searchParams.session,
     searchParams.type,
   ])
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
@@ -278,7 +283,8 @@ export function CommonLogsFilterBar<TData>(
     !!filters.channel ||
     !!filters.requestId ||
     !!filters.upstreamRequestId ||
-    !!filters.client
+    !!filters.client ||
+    !!filters.session
 
   const hasTypeFilter = logType !== LOG_TYPE_ALL_VALUE
   const hasAdditionalFilters =
@@ -291,6 +297,7 @@ export function CommonLogsFilterBar<TData>(
     filters.requestId,
     filters.upstreamRequestId,
     filters.client,
+    filters.session,
   ].filter(Boolean).length
   const sensitiveInputClass = sensitiveVisible
     ? undefined
@@ -542,6 +549,15 @@ export function CommonLogsFilterBar<TData>(
           placeholder={t('Client')}
           value={filters.client || ''}
           onChange={(e) => handleChange('client', e.target.value)}
+          onKeyDown={handleKeyDown}
+        />
+      </LogsFilterField>
+      <LogsFilterField>
+        <LogsFilterInput
+          placeholder={t('Search by session title or ID')}
+          aria-label={t('Session')}
+          value={filters.session || ''}
+          onChange={(e) => handleChange('session', e.target.value)}
           onKeyDown={handleKeyDown}
         />
       </LogsFilterField>

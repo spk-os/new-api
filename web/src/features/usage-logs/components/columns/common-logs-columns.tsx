@@ -691,6 +691,37 @@ export function useCommonLogsColumns(
       size: 120,
       meta: { label: t('Client'), mobileHidden: true },
     })
+    // 会话列：第一行会话标题，第二行会话 id（等宽小字）；两者皆空时不渲染。
+    columns.push({
+      accessorKey: 'session_title',
+      header: t('Session'),
+      cell: function SessionCell({ row }) {
+        const log = row.original
+        if (!isDisplayableLogType(log.type)) return null
+        const sessionTitle = log.session_title
+        const sessionId = log.session_id
+        if (!sessionTitle && !sessionId) return null
+        return (
+          <div className='flex max-w-[200px] flex-col gap-0.5'>
+            {sessionTitle && (
+              <span className='truncate text-xs' title={sessionTitle}>
+                {sessionTitle}
+              </span>
+            )}
+            {sessionId && (
+              <span
+                className='text-muted-foreground/70 truncate font-mono text-[11px] tabular-nums'
+                title={sessionId}
+              >
+                {sessionId}
+              </span>
+            )}
+          </div>
+        )
+      },
+      size: 200,
+      meta: { label: t('Session'), mobileHidden: true },
+    })
     columns.push(
       {
         accessorKey: 'model_name',

@@ -49,6 +49,8 @@ const consumeLog: UsageLog = {
   }),
   request_id: 'req-1',
   upstream_request_id: '',
+  session_id: '',
+  session_title: '',
 }
 
 async function chineseTranslator() {
@@ -113,7 +115,23 @@ describe('usage log CSV export', () => {
       '203.0.113.9',
       'req-1',
       '',
+      '',
     ])
+  })
+
+  test('session column exports the title above the session id', async () => {
+    const t = await chineseTranslator()
+    const withSession: UsageLog = {
+      ...consumeLog,
+      session_title: 'Refactor billing helpers',
+      session_id: 'sess-abc-123',
+    }
+
+    const header = getLogCsvHeader(false, t)
+    const row = getLogCsvRow(withSession, false, t)
+
+    expect(row).toHaveLength(header.length)
+    expect(row[header.length - 2]).toBe('Refactor billing helpers\nsess-abc-123')
   })
 
   test('top-up log row leaves usage cells empty and shows the translated content', async () => {

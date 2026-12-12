@@ -710,6 +710,24 @@ export function DetailsDialog(props: DetailsDialogProps) {
             />
           )}
 
+          {(props.log.session_title || props.log.session_id) && (
+            <DetailRow
+              label={t('Session')}
+              value={
+                <span className='flex flex-col gap-0.5'>
+                  {props.log.session_title && (
+                    <span className='break-all'>{props.log.session_title}</span>
+                  )}
+                  {props.log.session_id && (
+                    <span className='font-mono break-all'>
+                      {props.log.session_id}
+                    </span>
+                  )}
+                </span>
+              }
+            />
+          )}
+
           {showAdminIp && (
             <DetailRow
               label={t('IP Address')}

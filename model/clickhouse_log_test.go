@@ -152,3 +152,40 @@ func TestAssignDisplayLogIds(t *testing.T) {
 
 	assert.NotPanics(t, func() { assignDisplayLogIds(nil, 0) })
 }
+
+// TestClickHouseLogEnsureColumnsSQL pins the R1-DEF-7 fix: a pre-existing
+// ClickHouse logs table gains the newer client/session_id/session_title
+// columns via an idempotent ALTER, because CREATE TABLE IF NOT EXISTS never
+// adds columns to a table that already exists. No live ClickHouse instance is
+// available here (未实跑), so this asserts the emitted SQL and the
+// column-exists branch logic of the pure function; the migration itself is
+// exercised by the three-database verification runs.
+func TestClickHouseLogEnsureColumnsSQL(t *testing.T) {
+	t.Run("empty table gets all three columns in order", func(t *testing.T) {
+		assert.Equal(t, []string{
+			"ALTER TABLE logs ADD COLUMN client String DEFAULT ''",
+			"ALTER TABLE logs ADD COLUMN session_id String DEFAULT ''",
+			"ALTER TABLE logs ADD COLUMN session_title String DEFAULT ''",
+		}, clickHouseLogEnsureColumnsSQL(map[string]bool{}))
+	})
+
+	t.Run("existing column sends no ALTER", func(t *testing.T) {
+		assert.Equal(t, []string{
+			"ALTER TABLE logs ADD COLUMN session_id String DEFAULT ''",
+			"ALTER TABLE logs ADD COLUMN session_title String DEFAULT ''",
+		}, clickHouseLogEnsureColumnsSQL(map[string]bool{"client": true}))
+	})
+
+	t.Run("fully migrated table sends nothing", func(t *testing.T) {
+		assert.Empty(t, clickHouseLogEnsureColumnsSQL(map[string]bool{
+			"client": true, "session_id": true, "session_title": true,
+		}))
+	})
+
+	t.Run("create table DDL still carries the columns for fresh tables", func(t *testing.T) {
+		sql := clickHouseLogCreateTableSQL(0)
+		for _, column := range []string{"client", "session_id", "session_title"} {
+			assert.Contains(t, sql, column+" String DEFAULT ''")
+		}
+	})
+}

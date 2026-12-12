@@ -59,6 +59,7 @@ export function buildSearchParams(
           upstreamRequestId: commonFilters.upstreamRequestId,
         }),
         ...(commonFilters.client && { client: commonFilters.client }),
+        ...(commonFilters.session && { session: commonFilters.session }),
       }
     }
     case 'drawing': {
