@@ -268,6 +268,15 @@ type Provider struct {
 	// tier scheduling/circuit-breaking for this provider; nil inherits the
 	// global default. See GatewayYaml.DailyTokenTiers.
 	DailyTokenTiers []float64 `yaml:"dailyTokenTiers"`
+
+	// DailyTokenMax is the provider's daily token hard cap (unit: W, 1 W =
+	// 10000 tokens; 0/omitted = off). Once today's usage of the provider's
+	// channel (prompt+completion+cache, the same counter dailyTokenTiers
+	// uses) has reached the cap, the provider is excluded from all
+	// new-request routing (candidate filtering, affinity sticky, chain
+	// failover, retry executor) for the rest of the local day; the counter
+	// resets at local midnight (00:00).
+	DailyTokenMax float64 `yaml:"daily_token_max"`
 }
 
 // ModelGroup - a group of models within a provider.
@@ -470,6 +479,10 @@ type RoutePreviewResult struct {
 	// means every candidate reached its highest tier and live traffic would
 	// answer 403 GATEWAY_DAILY_TIER_CIRCUIT_BROKEN.
 	DailyTierScheduling *RoutePreviewDailyTier `json:"daily_tier_scheduling,omitempty"`
+	// DailyTokenMaxAllBroken means every candidate hit its provider's
+	// daily_token_max hard cap and live traffic would answer 403
+	// GATEWAY_DAILY_TOKEN_MAX_EXCEEDED.
+	DailyTokenMaxAllBroken bool `json:"daily_token_max_all_broken,omitempty"`
 }
 
 // RoutePreviewDailyTier summarises the daily-tier pass for the preview API.

@@ -59,6 +59,11 @@ func ExecuteWithPlan(c *gin.Context, plan *GatewayPlan, doOnce func(cand *Candid
 		if IsProviderInCooldown(cand.ProviderId) {
 			continue
 		}
+		// The provider's daily_token_max may be crossed mid-request by
+		// usage increments; retries/failover must not re-enter it.
+		if providerDailyMaxExceeded(cand.ProviderId) {
+			continue
+		}
 
 		keys := cand.Keys
 		if len(keys) == 0 {

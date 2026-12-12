@@ -20,6 +20,14 @@ package gateway
 // increments, so tier boundaries across nodes may drift by a few minutes of
 // traffic — accepted by design. LogConsumeEnabled must stay on, otherwise no
 // increments are recorded and tiers never advance.
+//
+// On top of the ladder, providers.<id>.daily_token_max (W) is a hard daily
+// token cap: once the provider's channel usage reaches the cap the provider
+// is excluded from all new-request routing (candidate filtering, affinity
+// sticky break, chain failover, retry executor) for the rest of the local
+// day, and when a request has no capped-exempt candidate left the middleware
+// answers 403 GATEWAY_DAILY_TOKEN_MAX_EXCEEDED. The cap reuses the same
+// per-channel daily counter as the tier ladder.
 
 import (
 	"fmt"
@@ -41,6 +49,10 @@ const (
 	// dailyTierCircuitBrokenCode is the error code returned when every
 	// candidate of a request reached the provider's highest daily tier.
 	dailyTierCircuitBrokenCode = "GATEWAY_DAILY_TIER_CIRCUIT_BROKEN"
+
+	// dailyTokenMaxExceededCode is the error code returned when every
+	// candidate of a request hit its provider's daily_token_max hard cap.
+	dailyTokenMaxExceededCode = "GATEWAY_DAILY_TOKEN_MAX_EXCEEDED"
 
 	// dailyTierChanIdTTL bounds the provider-name → channel-id cache.
 	dailyTierChanIdTTL = 60 * time.Second
@@ -353,6 +365,11 @@ func shouldBreakAffinityByDailyTier(cand *Candidate, prof *EffectiveProfile, req
 	if cand == nil {
 		return false
 	}
+	// A sticky provider that hit its daily_token_max hard cap must be
+	// dropped unconditionally.
+	if providerDailyMaxExceeded(cand.ProviderId) {
+		return true
+	}
 	tt, stickyTier, enabled := dailyTierState(cand.ProviderId)
 	if !enabled {
 		return false
@@ -388,6 +405,80 @@ func abortWithGatewayDailyTierBroken(c *gin.Context, requestModel string) {
 			"message": common.MessageWithRequestId(msg, c.GetString(common.RequestIdKey)),
 			"type":    "new_api_error",
 			"code":    dailyTierCircuitBrokenCode,
+		},
+	})
+	c.Abort()
+	logger.LogError(c.Request.Context(), msg)
+}
+
+// providerDailyMaxExceeded reports whether the provider's daily_token_max
+// hard cap has been reached today (usage >= cap, W units). false when the
+// feature is off (no cap configured or provider unknown).
+func providerDailyMaxExceeded(providerId string) bool {
+	cfg := GetConfig()
+	if cfg == nil {
+		return false
+	}
+	p := cfg.Providers[providerId]
+	if p == nil || p.DailyTokenMax <= 0 {
+		return false
+	}
+	return float64(channelDailyUsedTokens(providerChannelId(p.Name))) >= p.DailyTokenMax*dailyTierWUnit
+}
+
+// ApplyDailyTokenMax filters candidates whose provider hit its
+// daily_token_max hard cap (usage >= cap, W units; the per-provider verdict
+// is computed once per call). Returns the filtered list and allBroken=true
+// when the input was non-empty but every candidate was capped. When no
+// candidate's provider has a cap configured the input is returned as is.
+func ApplyDailyTokenMax(cands []*Candidate) ([]*Candidate, bool) {
+	if len(cands) == 0 {
+		return cands, false
+	}
+	exceeded := make(map[string]bool, len(cands))
+	capped := false
+	for _, cand := range cands {
+		if cand == nil {
+			continue
+		}
+		if _, ok := exceeded[cand.ProviderId]; ok {
+			continue
+		}
+		exceeded[cand.ProviderId] = providerDailyMaxExceeded(cand.ProviderId)
+		if exceeded[cand.ProviderId] {
+			capped = true
+		}
+	}
+	if !capped {
+		return cands, false
+	}
+	out := make([]*Candidate, 0, len(cands))
+	allBroken := true
+	for _, cand := range cands {
+		if cand == nil {
+			continue
+		}
+		if exceeded[cand.ProviderId] {
+			continue // hit the hard cap — excluded from routing today
+		}
+		allBroken = false
+		out = append(out, cand)
+	}
+	if allBroken {
+		return nil, true
+	}
+	return out, false
+}
+
+// abortWithGatewayDailyTokenMax answers 403 when every candidate hit its
+// provider's daily_token_max hard cap. Mirrors abortWithGatewayDailyTierBroken.
+func abortWithGatewayDailyTokenMax(c *gin.Context, requestModel string) {
+	msg := fmt.Sprintf("daily token limit reached: every routed provider for model %q has hit its daily_token_max cap; the counter resets at local midnight (00:00)", requestModel)
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": gin.H{
+			"message": common.MessageWithRequestId(msg, c.GetString(common.RequestIdKey)),
+			"type":    "new_api_error",
+			"code":    dailyTokenMaxExceededCode,
 		},
 	})
 	c.Abort()

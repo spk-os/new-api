@@ -182,6 +182,15 @@ func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupN
 	}
 	if plan == nil {
 		cands := buildCandidates(prof, requestedModel, opts, c)
+		// Daily token hard cap (daily_token_max): drop providers that
+		// already exhausted today's cap. When every candidate is capped,
+		// short-circuit with 403 — the request must not fall through to
+		// the native channel path.
+		cands, maxBroken := ApplyDailyTokenMax(cands)
+		if maxBroken {
+			abortWithGatewayDailyTokenMax(c, requestedModel)
+			return nil, nil, false
+		}
 		// Daily token-tier scheduling: reorder by today's usage tier
 		// (outranks the static order) and drop circuit-broken providers.
 		// When every candidate is broken, short-circuit with 403 — the

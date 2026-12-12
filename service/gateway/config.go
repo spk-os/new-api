@@ -247,6 +247,9 @@ func validate(cfg *GatewayYaml) error {
 		if err := validateDailyTokenTiers(fmt.Sprintf("providers.%s.dailyTokenTiers", id), prov.DailyTokenTiers); err != nil {
 			return err
 		}
+		if prov.DailyTokenMax < 0 {
+			return fmt.Errorf("gateway config: providers.%s.daily_token_max must be >= 0 (W units, 0 = off)", id)
+		}
 		if strings.TrimSpace(prov.Name) == "" {
 			return fmt.Errorf("gateway config: providers.%s.name is required", id)
 		}

@@ -180,7 +180,9 @@ func IsModelChainRequest(plan *GatewayPlan) bool {
 // Provider cooldown deliberately does not filter here: the chain is the
 // client-configured failover order, and the provider that just failed is put
 // on cooldown by the same attempt, so filtering on it would make the whole
-// chain unreachable exactly when failover is needed.
+// chain unreachable exactly when failover is needed. The daily_token_max
+// hard cap DOES filter: it is an admin constraint, not a failure signal, and
+// a capped provider must not receive any new attempt (see nextChainCandidate).
 func NextChainCandidate(c *gin.Context, plan *GatewayPlan, failedChannelId int) (*Candidate, bool) {
 	next := nextChainCandidate(plan, recordAttempts(c, failedChannelId))
 	if next == nil {
@@ -352,6 +354,12 @@ func nextChainCandidate(plan *GatewayPlan, attempts chainAttempts) *Candidate {
 		// is to the next model, which the same channel serves under its own
 		// upstream identity.
 		if attempts.models[cand.ChainKey()] || (tierRequest && attempts.channels[cand.ChannelId]) {
+			continue
+		}
+		// daily_token_max is a hard admin cap, unlike cooldown: a provider
+		// that exhausted today's cap must not receive any new attempt, even
+		// through chain failover (usage may cross the cap mid-request).
+		if providerDailyMaxExceeded(cand.ProviderId) {
 			continue
 		}
 		return cand

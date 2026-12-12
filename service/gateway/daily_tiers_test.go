@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -186,7 +188,7 @@ func TestApplyDailyTierScheduling_AllBroken(t *testing.T) {
 	setupDailyTierTestDB(t)
 	dailyTierConfig(t)
 	id1 := seedDailyTierChannel(t, "ch-p1", 10000*10000) // tier 2 == len(tiers) → broken
-	seedDailyTierChannel(t, "ch-p2", 20000*10000) // broken
+	seedDailyTierChannel(t, "ch-p2", 20000*10000)        // broken
 
 	cands := BuildCandidates(&EffectiveProfile{}, "m1", nil)
 	require.Len(t, cands, 2)
@@ -308,6 +310,11 @@ func dailyTierMiddlewareRequest(t *testing.T, body string, headers map[string]st
 	reached := false
 	r.POST("/v1/chat/completions", GatewayStrategyMiddleware(), func(c *gin.Context) {
 		reached = true
+		// Echo the locked channel so tests can assert WHICH provider serves
+		// the request, not only that it was served.
+		if id := c.GetInt(string(constant.ContextKeyGatewayLockedChannelId)); id > 0 {
+			c.Header("X-Test-Locked-Channel", strconv.Itoa(id))
+		}
 		c.Status(http.StatusOK)
 	})
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body))
@@ -413,4 +420,150 @@ func setConfigWithExtraTier(t *testing.T) {
 	cfg := GetConfig()
 	cfg.DailyTokenTiers = []float64{5000, 10000, 15000}
 	SetConfig(cfg)
+}
+
+// dailyTokenMaxConfig rewrites the shared dailyTierConfig fixture with
+// per-provider daily_token_max caps (p1 = cap1, p2 = cap2, both in W).
+func dailyTokenMaxConfig(t *testing.T, cap1, cap2 float64) {
+	t.Helper()
+	dailyTierConfig(t)
+	cfg := GetConfig()
+	cfg.Providers["p1"].DailyTokenMax = cap1
+	cfg.Providers["p2"].DailyTokenMax = cap2
+	SetConfig(cfg)
+}
+
+func TestProviderDailyMaxExceeded_Table(t *testing.T) {
+	cases := []struct {
+		name string
+		cap1 float64
+		used int64
+		want bool
+	}{
+		{"cap off (0)", 0, 999_999_999, false},
+		{"below cap", 1, 9999, false},
+		{"usage == cap (>= boundary)", 1, 10000, true},
+		{"above cap", 1, 10001, true},
+		{"fractional W cap", 0.5, 5000, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetDailyTierState(t)
+			setupDailyTierTestDB(t)
+			dailyTokenMaxConfig(t, tc.cap1, 0)
+			seedDailyTierChannel(t, "ch-p1", tc.used)
+
+			assert.Equal(t, tc.want, providerDailyMaxExceeded("p1"))
+			assert.False(t, providerDailyMaxExceeded("p2"), "no cap configured")
+			assert.False(t, providerDailyMaxExceeded("unknown"), "unknown provider is never capped")
+		})
+	}
+}
+
+func TestApplyDailyTokenMax_FiltersCappedCandidates(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	dailyTokenMaxConfig(t, 1, 10)           // p1: 1W, p2: 10W
+	seedDailyTierChannel(t, "ch-p1", 10000) // p1 at cap
+	seedDailyTierChannel(t, "ch-p2", 99999) // p2 below its 10W cap
+
+	cands := BuildCandidates(&EffectiveProfile{}, "m1", nil)
+	require.Len(t, cands, 2)
+	out, allBroken := ApplyDailyTokenMax(cands)
+	require.False(t, allBroken)
+	require.Len(t, out, 1)
+	assert.Equal(t, "p2", out[0].ProviderId, "only the capped provider is filtered")
+}
+
+func TestApplyDailyTokenMax_NoCapConfiguredPassesThrough(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	// Shared fixture: no provider has a daily_token_max configured.
+	dailyTierConfig(t)
+	seedDailyTierChannel(t, "ch-p1", 5000*10000)
+	seedDailyTierChannel(t, "ch-p2", 5000*10000)
+
+	cands := BuildCandidates(&EffectiveProfile{}, "m1", nil)
+	require.Len(t, cands, 2)
+	out, allBroken := ApplyDailyTokenMax(cands)
+	assert.False(t, allBroken)
+	require.Len(t, out, 2)
+	assert.Equal(t, "p1", out[0].ProviderId)
+	assert.Equal(t, "p2", out[1].ProviderId)
+}
+
+func TestApplyDailyTokenMax_AllCapped(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	dailyTokenMaxConfig(t, 1, 1)
+	seedDailyTierChannel(t, "ch-p1", 10000) // == cap
+	seedDailyTierChannel(t, "ch-p2", 10000) // == cap
+
+	cands := BuildCandidates(&EffectiveProfile{}, "m1", nil)
+	require.Len(t, cands, 2)
+	out, allBroken := ApplyDailyTokenMax(cands)
+	assert.True(t, allBroken)
+	assert.Empty(t, out)
+}
+
+func TestApplyDailyTokenMax_NilCandidatesSkipped(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	dailyTokenMaxConfig(t, 1, 0)
+	seedDailyTierChannel(t, "ch-p1", 10000) // p1 capped
+
+	in := []*Candidate{nil, {ProviderId: "p1"}, {ProviderId: "p2"}}
+	out, allBroken := ApplyDailyTokenMax(in)
+	require.False(t, allBroken)
+	require.Len(t, out, 1)
+	assert.Equal(t, "p2", out[0].ProviderId)
+}
+
+func TestShouldBreakAffinityByDailyTier_CappedStickyProvider(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	dailyTokenMaxConfig(t, 1, 0) // p1 capped at 1W
+	seedDailyTierChannel(t, "ch-p1", 10000)
+
+	cand := &Candidate{ProviderId: "p1"}
+	assert.True(t, shouldBreakAffinityByDailyTier(cand, &EffectiveProfile{}, "m1", &GatewayOptions{}),
+		"a capped sticky provider must always be dropped")
+
+	// Below cap the tier logic applies unchanged (p1 tier 0 here → keep).
+	resetDailyTierState(t)
+	RecordChannelDailyUsage(providerChannelId("ch-p1"), 100)
+	assert.False(t, shouldBreakAffinityByDailyTier(cand, &EffectiveProfile{}, "m1", &GatewayOptions{}))
+}
+
+func TestGatewayStrategyMiddleware_AllCapped403(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	setDailyTierMiddlewareEnv(t)
+	dailyTokenMaxConfig(t, 1, 1)
+	seedDailyTierChannel(t, "ch-p1", 10000) // == cap
+	seedDailyTierChannel(t, "ch-p2", 10000) // == cap
+
+	w, reached := dailyTierMiddlewareRequest(t, `{"model":"m1","messages":[]}`, nil)
+	require.False(t, reached, "request must be aborted before the handler")
+	require.Equal(t, http.StatusForbidden, w.Code)
+
+	body := w.Body.String()
+	assert.Contains(t, body, dailyTokenMaxExceededCode)
+	assert.Contains(t, body, "new_api_error")
+	assert.NotContains(t, body, dailyTierCircuitBrokenCode, "the daily-tier 403 code must not fire for the hard cap")
+}
+
+func TestGatewayStrategyMiddleware_CappedProviderSkipped(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	setDailyTierMiddlewareEnv(t)
+	dailyTokenMaxConfig(t, 1, 0) // only p1 capped
+	seedDailyTierChannel(t, "ch-p1", 10000)
+	p2Id := seedDailyTierChannel(t, "ch-p2", 0)
+
+	w, reached := dailyTierMiddlewareRequest(t, `{"model":"m1","messages":[]}`, nil)
+	require.True(t, reached, "a healthy provider exists, so the request must be served")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, strconv.Itoa(p2Id), w.Header().Get("X-Test-Locked-Channel"),
+		"the request must land on the uncapped p2 channel, never on capped p1")
 }

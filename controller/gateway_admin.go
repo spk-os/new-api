@@ -116,6 +116,10 @@ func PreviewGatewayRoute(c *gin.Context) {
 
 	candidates := gateway.BuildCandidates(profile, req.Model, nil)
 
+	// Mirror the live GatewayStrategyMiddleware daily-token-max pass so
+	// operators can verify hard-cap exclusion before enabling limits.
+	candidates, maxBroken := gateway.ApplyDailyTokenMax(candidates)
+
 	// Mirror the live GatewayStrategyMiddleware daily-tier pass so operators
 	// can verify tier ordering and circuit-breaking before enabling limits.
 	candidates, allBroken := gateway.ApplyDailyTierScheduling(candidates)
@@ -126,12 +130,13 @@ func PreviewGatewayRoute(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, &gateway.RoutePreviewResult{
-		Group:               req.Group,
-		ClientId:            req.ClientId,
-		Model:               req.Model,
-		Strategy:            strategy,
-		Candidates:          candidates,
-		DailyTierScheduling: &gateway.RoutePreviewDailyTier{AllBroken: allBroken},
+		Group:                  req.Group,
+		ClientId:               req.ClientId,
+		Model:                  req.Model,
+		Strategy:               strategy,
+		Candidates:             candidates,
+		DailyTierScheduling:    &gateway.RoutePreviewDailyTier{AllBroken: allBroken},
+		DailyTokenMaxAllBroken: maxBroken,
 	})
 }
 

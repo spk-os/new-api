@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func init() {
@@ -289,6 +290,40 @@ func TestExecuteWithPlan_ResponseAlreadyWritten(t *testing.T) {
 	if !errors.Is(err, ErrResponseAlreadyWritten) {
 		t.Fatalf("expected ErrResponseAlreadyWritten, got %v", err)
 	}
+}
+
+// TestExecuteWithPlan_DailyTokenMaxSkipsCappedProvider guards the executor
+// hard-cap guard: a candidate whose provider hit its daily_token_max must be
+// skipped even mid-request, so the request lands on the next candidate.
+func TestExecuteWithPlan_DailyTokenMaxSkipsCappedProvider(t *testing.T) {
+	resetExecutorState()
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+
+	// p1 capped at 1W and already at the cap; p2 uncapped.
+	setTestConfig(t, &GatewayYaml{
+		Providers: map[string]*Provider{
+			"capped":   {Name: "exec-capped", DailyTokenMax: 1},
+			"uncapped": {Name: "exec-uncapped"},
+		},
+	})
+	seedDailyTierChannel(t, "exec-capped", 10000) // == cap → excluded
+	seedDailyTierChannel(t, "exec-uncapped", 0)
+
+	c := newTestCtx()
+	capped := &Candidate{ProviderId: "capped", Keys: []string{"k1"}, ActualModel: "m1"}
+	other := &Candidate{ProviderId: "uncapped", Keys: []string{"k2"}, ActualModel: "m1"}
+	plan := newPlan(capped, other)
+
+	calls := []string{}
+	resp, err := ExecuteWithPlan(c, plan, func(cand *Candidate) (*http.Response, *dto.OpenAIErrorWithStatusCode) {
+		calls = append(calls, cand.ProviderId)
+		return &http.Response{StatusCode: 200}, nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, []string{"uncapped"}, calls, "the capped provider must be skipped without a single attempt")
 }
 
 func TestReorderByFailoverPriority_SameProvider(t *testing.T) {

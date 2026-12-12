@@ -624,3 +624,43 @@ func TestParseAndValidate_DailyTokenTiers(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAndValidate_DailyTokenMax(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		ok    bool
+	}{
+		{"negative rejected", "daily_token_max: -1", false},
+		{"negative fractional rejected", "daily_token_max: -0.5", false},
+		{"zero passes", "daily_token_max: 0", true},
+		{"positive integer W passes", "daily_token_max: 5000", true},
+		{"positive fractional W passes", "daily_token_max: 1.5", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetGlobalState(t)
+			src := strings.Replace(validYAML, "  zen:", "  zen:\n    "+tc.value, 1)
+			cfg, err := ParseAndValidate(src)
+			if !tc.ok {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "providers.zen.daily_token_max must be >= 0")
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, cfg)
+		})
+	}
+
+	// Exact parsed values for the boundary cases.
+	resetGlobalState(t)
+	zero := strings.Replace(validYAML, "  zen:", "  zen:\n    daily_token_max: 0", 1)
+	cfg, err := ParseAndValidate(zero)
+	require.NoError(t, err)
+	assert.Equal(t, 0.0, cfg.Providers["zen"].DailyTokenMax, "0 = off must parse and stay 0")
+
+	resetGlobalState(t)
+	frac := strings.Replace(validYAML, "  zen:", "  zen:\n    daily_token_max: 1.5", 1)
+	cfg, err = ParseAndValidate(frac)
+	require.NoError(t, err)
+	assert.Equal(t, 1.5, cfg.Providers["zen"].DailyTokenMax, "fractional W must survive parsing")
+}

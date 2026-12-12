@@ -90,6 +90,38 @@ func TestNextChainCandidate_ChainIgnoresCooldown(t *testing.T) {
 	assert.Equal(t, "tail", got.ProviderId)
 }
 
+// TestNextChainCandidate_SkipsDailyMaxCapped protects the hard-cap contract
+// on the failover path: unlike cooldown, daily_token_max is an admin
+// constraint — a provider that reached today's cap (including crossing it
+// mid-request) must never receive the next chain attempt.
+func TestNextChainCandidate_SkipsDailyMaxCapped(t *testing.T) {
+	resetDailyTierState(t)
+	setupDailyTierTestDB(t)
+	prevCfg := GetConfig()
+	t.Cleanup(func() { SetConfig(prevCfg) })
+	SetConfig(&GatewayYaml{Providers: map[string]*Provider{
+		"head": {Name: "ch-head", Enabled: true},
+		"tail": {Name: "ch-tail", Enabled: true, DailyTokenMax: 1}, // 1W = 10000 tokens
+	}})
+	seedDailyTierChannel(t, "ch-head", 0)
+	tailId := seedDailyTierChannel(t, "ch-tail", 9999)
+
+	c := &gin.Context{}
+	plan := chainPlan(c,
+		&Candidate{ProviderId: "head", ChannelId: 10, ActualModel: "chainA"},
+		&Candidate{ProviderId: "tail", ChannelId: 11, ActualModel: "chainB"},
+	)
+
+	got, ok := NextChainCandidate(c, plan, 10)
+	require.True(t, ok)
+	assert.Equal(t, "tail", got.ProviderId, "below the cap the tail is a normal failover target")
+
+	// Usage crosses the cap mid-request: the tail must no longer be offered.
+	RecordChannelDailyUsage(tailId, 1)
+	_, ok = NextChainCandidate(c, plan, 10)
+	assert.False(t, ok, "a provider at its daily_token_max must not receive a failover attempt")
+}
+
 // TestNextChainCandidate_OrderedChainOnly protects the scope: without a
 // TierRequest only OrderedChain candidates are chain members, and a plan
 // without any chain request yields nothing.
