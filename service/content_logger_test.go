@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	gwconfig "github.com/QuantumNous/new-api/service/gateway"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -306,4 +308,178 @@ func TestQueryByTimestamp_ReturnsNilOutsideWindow(t *testing.T) {
 	cl := &ContentLogger{dir: dir}
 	prefix := []byte(`"request_id":"` + rid + `"`)
 	assert.Nil(t, cl.queryByTimestamp(reqTs, prefix, rid))
+}
+
+// --- 多目录路由（网关 yaml logs 段）-------------------------------------
+//
+// 测试注册表隔离：swapContentLoggerRegistry 把全局注册表/默认目录实例换成
+// 测试私有副本，测试结束恢复，避免污染其他用例。
+
+func swapContentLoggerRegistry(t *testing.T, defDir string) {
+	t.Helper()
+	contentLoggerMu.Lock()
+	savedGlobal := globalContentLogger
+	savedRegistry := contentLoggerRegistry
+	require.NoError(t, os.MkdirAll(defDir, 0o755))
+	globalContentLogger = &ContentLogger{dir: defDir, maxSize: int64(DefaultMaxSizeMB) * 1024 * 1024}
+	contentLoggerRegistry = map[string]*ContentLogger{defDir: globalContentLogger}
+	contentLoggerMu.Unlock()
+	t.Cleanup(func() {
+		contentLoggerMu.Lock()
+		globalContentLogger = savedGlobal
+		contentLoggerRegistry = savedRegistry
+		contentLoggerMu.Unlock()
+	})
+}
+
+// setGatewayContentLogRoutes 用 SetConfig 注入 logs 段配置（gateway 包测试
+// 专用钩子，生产代码经 SaveConfig 热载）。
+func setGatewayContentLogRoutes(t *testing.T, yamlText string) {
+	t.Helper()
+	cfg, err := gwconfig.ParseAndValidate(yamlText)
+	require.NoError(t, err)
+	gwconfig.SetConfig(cfg)
+	t.Cleanup(func() { gwconfig.SetConfig(nil) })
+}
+
+// TestContentLoggerFor_RoutesByNameAndType 锁定路由优先级：先精确渠道名、
+// 再渠道类型、未命中回落默认目录；命中目录惰性创建。
+func TestContentLoggerFor_RoutesByNameAndType(t *testing.T) {
+	defDir := filepath.Join(t.TempDir(), "default")
+	routedDir := filepath.Join(t.TempDir(), "routed")
+	typeDir := filepath.Join(t.TempDir(), "by-type")
+	swapContentLoggerRegistry(t, defDir)
+	setGatewayContentLogRoutes(t, `llm_gateway:
+  default:
+    version: "1.0"
+    enabled: true
+providers:
+  zen:
+    name: zen
+    url: https://api.zen.example/v1
+    key: sk-aaa
+    order: 1
+    models:
+      - name: chat
+        model: zen-large
+        order: 1
+logs:
+  channel_dirs:
+    - deveco=`+routedDir+`
+    - type:60=`+typeDir+`
+`)
+
+	assert.Equal(t, routedDir, ContentLoggerFor("deveco", 1).dir, "名称精确匹配优先")
+	assert.Equal(t, typeDir, ContentLoggerFor("other", 60).dir, "未命中名称时按类型匹配")
+	assert.Equal(t, defDir, ContentLoggerFor("other", 1).dir, "全部未命中回落默认目录")
+	for _, d := range []string{routedDir, typeDir} {
+		info, err := os.Stat(d)
+		require.NoError(t, err, "命中目录必须被惰性创建")
+		assert.True(t, info.IsDir())
+	}
+}
+
+// TestRecordContentLog_MultiDirWriteAndQuery 锁定端到端行为：按名称规则路由
+// 的请求写入独立目录、未命中的写默认目录；QueryContentLog 在两个目录都能
+// 查回各自条目。
+func TestRecordContentLog_MultiDirWriteAndQuery(t *testing.T) {
+	requireCmd(t, "grep")
+	defDir := filepath.Join(t.TempDir(), "default")
+	routedDir := filepath.Join(t.TempDir(), "routed")
+	swapContentLoggerRegistry(t, defDir)
+	setGatewayContentLogRoutes(t, `llm_gateway:
+  default:
+    version: "1.0"
+    enabled: true
+providers:
+  zen:
+    name: zen
+    url: https://api.zen.example/v1
+    key: sk-aaa
+    order: 1
+    models:
+      - name: chat
+        model: zen-large
+        order: 1
+logs:
+  channel_dirs:
+    - deveco=`+routedDir+`
+`)
+
+	savedEnabled := common.ContentLogEnabled
+	common.ContentLogEnabled = true
+	t.Cleanup(func() { common.ContentLogEnabled = savedEnabled })
+
+	now := time.Now().UTC()
+	// request_id 形如 YYYYMMDDHHmmSS + 9 位纳秒 + 尾巴（>=17 字符）。
+	ridRouted := now.Format("20060102150405") + "000000001-routed"
+	ridDefault := now.Format("20060102150405") + "000000002-default"
+
+	RecordContentLog(mkContentEntry(ridRouted), "deveco", 60)
+	RecordContentLog(mkContentEntry(ridDefault), "other", 1)
+
+	// 路由目录与默认目录各恰好落一个新格式 .log 文件（文件名含毫秒时间戳，
+	// 两次写入不要求同名，避免同毫秒竞争导致 flaky）。
+	routedFiles := listContentLogFiles(t, routedDir)
+	require.Len(t, routedFiles, 1, "路由目录恰好一个 .log 文件")
+	defFiles := listContentLogFiles(t, defDir)
+	require.Len(t, defFiles, 1, "默认目录恰好一个 .log 文件")
+
+	got, err := QueryContentLog(ridRouted)
+	require.NoError(t, err)
+	require.NotNil(t, got, "路由目录条目必须能查回")
+	assert.Equal(t, ridRouted, got.RequestID)
+
+	got, err = QueryContentLog(ridDefault)
+	require.NoError(t, err)
+	require.NotNil(t, got, "默认目录条目必须能查回")
+	assert.Equal(t, ridDefault, got.RequestID)
+}
+
+// listContentLogFiles 返回目录里所有新格式内容日志文件名。
+func listContentLogFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && contentLogFileRe.MatchString(e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+// TestMigrateOldLogs_MovesFilesToCurrentDefault 锁定启动迁移契约：旧目录下
+// 的文件搬到当前默认目录（globalContentLogger.dir，即 env/常量解析后的值），
+// 已存在的同名文件不覆盖，子目录跳过。
+func TestMigrateOldLogs_MovesFilesToCurrentDefault(t *testing.T) {
+	defDir := t.TempDir()
+	oldDir := t.TempDir()
+	swapContentLoggerRegistry(t, defDir)
+
+	name := "20260807-080317.516.log"
+	require.NoError(t, os.WriteFile(filepath.Join(oldDir, name), []byte("old-content\n"), 0o644))
+	// 已存在同名文件：必须跳过（不覆盖），旧文件原样保留。
+	keptName := "20260807-090000.000.log"
+	require.NoError(t, os.WriteFile(filepath.Join(oldDir, keptName), []byte("old\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(defDir, keptName), []byte("new\n"), 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(oldDir, "subdir"), 0o755))
+
+	migrateOldLogs(oldDir)
+
+	assert.FileExists(t, filepath.Join(defDir, name), "旧目录文件必须搬到当前默认目录")
+	assert.NoFileExists(t, filepath.Join(oldDir, name))
+	data, err := os.ReadFile(filepath.Join(defDir, keptName))
+	require.NoError(t, err)
+	assert.Equal(t, "new\n", string(data), "重名文件不覆盖")
+	assert.NoFileExists(t, filepath.Join(defDir, "subdir"), "子目录跳过不迁移")
+
+	// oldDir == newDir 时短路，无副作用。
+	before, err := os.ReadDir(defDir)
+	require.NoError(t, err)
+	migrateOldLogs(defDir)
+	after, err := os.ReadDir(defDir)
+	require.NoError(t, err)
+	assert.Len(t, after, len(before))
 }

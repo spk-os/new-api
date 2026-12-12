@@ -12,10 +12,10 @@
 #   4. .log.gz 删除与否由用户校验后自行决定, 脚本末尾给出建议命令但不执行
 #
 # 用法: gateway-recompress-zstd.sh [日志目录]
-#   默认目录: /root/share/ops/logs/new-api
+#   默认目录: /data/ops/logs/new-api
 set -uo pipefail
 
-LOG_DIR="${1:-/root/share/ops/logs/new-api}"
+LOG_DIR="${1:-/data/ops/logs/new-api}"
 ZSTD_LEVEL_ARGS="--ultra -22 --long=27 -T0"   # 与 SpeedBestCompression 同档, 实测 <2%
 REPORT="${LOG_DIR}/recompress-zstd-report-$(date +%Y%m%d%H%M%S).txt"
 

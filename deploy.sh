@@ -6,7 +6,7 @@ NAME="new-api"
 PORT="3500"
 IMAGE="new-api:gateway"
 DATA_DIR="/data"
-LOG_DIR="/root/share/ops/logs/new-api"
+LOG_DIR="/data/ops/logs/new-api"
 
 usage() {
     echo "Usage: $0 {start|stop|restart|logs|rebuild|status}"

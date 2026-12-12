@@ -123,7 +123,7 @@ func ContentCaptureMiddleware() gin.HandlerFunc {
 		if gwVal, ok := c.Get("_gateway_plan"); ok {
 			if plan, ok := gwVal.(*gwpackage.GatewayPlan); ok && plan != nil {
 				gl := &GatewayLog{
-					StickyEnabled:  c.GetString("X-Sticky-Route") != "false",
+					StickyEnabled: c.GetString("X-Sticky-Route") != "false",
 				}
 				if cid, ok := c.Get("_gateway_client_id"); ok {
 					gl.ClientId, _ = cid.(string)
@@ -154,7 +154,7 @@ func ContentCaptureMiddleware() gin.HandlerFunc {
 			}
 		}
 
-		RecordContentLog(entry)
+		RecordContentLog(entry, channelName, common.GetContextKeyInt(c, constant.ContextKeyChannelType))
 		common.SysLog("content_logger: recorded content for request_id=" + requestID)
 	}
 }

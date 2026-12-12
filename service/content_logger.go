@@ -12,9 +12,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service/gateway"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 )
@@ -76,10 +78,12 @@ type GatewayLog struct {
 // ---------------------------------------------------------------------------
 
 const (
-	// ContentLogDir is the new storage directory for content logs.
-	ContentLogDir = "/root/share/ops/logs/new-api"
-	// OldContentLogDir is the pre-migration directory; files are moved to ContentLogDir at startup.
-	OldContentLogDir = "/data/content-logs"
+	// ContentLogDir is the default storage directory for content logs (same
+	// path inside the production container and on the host via bind mount).
+	ContentLogDir = "/data/ops/logs/new-api"
+	// OldContentLogDir is the pre-migration directory; files are moved to
+	// the current default directory (env/constant resolved) at startup.
+	OldContentLogDir = "/root/share/ops/logs/new-api"
 	// ContentLogFileSuffix is the extension for active (uncompressed) log files.
 	ContentLogFileSuffix = ".log"
 	// ContentLogGzipSuffix is the extension for gzip-compressed log files (legacy archives, still queryable).
@@ -122,6 +126,15 @@ type ContentLogger struct {
 	currentName string
 }
 
+// contentLoggerRegistry holds one ContentLogger per directory (routes from
+// the gateway yaml logs section). globalContentLogger is the startup
+// default and is registered here by InitContentLogger so QueryContentLog
+// can iterate every directory uniformly.
+var (
+	contentLoggerMu       sync.Mutex
+	contentLoggerRegistry = map[string]*ContentLogger{}
+)
+
 var globalContentLogger = &ContentLogger{
 	dir:     ContentLogDir,
 	maxSize: int64(DefaultMaxSizeMB) * 1024 * 1024,
@@ -134,16 +147,118 @@ func InitContentLogger() {
 	if err := os.MkdirAll(globalContentLogger.dir, 0755); err != nil {
 		common.SysLog("content_logger: failed to create dir: " + err.Error())
 	}
-	migrateOldLogs()
+	contentLoggerMu.Lock()
+	contentLoggerRegistry[globalContentLogger.dir] = globalContentLogger
+	contentLoggerMu.Unlock()
+	// 同步注册所有路由目录（只建目录，不搬数据），保证重启后未写入前
+	// QueryContentLog 也能查到历史条目。
+	RegisterContentLogDirs()
+	// 迁移走异步 goroutine + 文件锁：HA 双容器并发迁移由锁串行化，
+	// 同步执行则可能因跨设备大文件迁移拖过健康检查 start_period。
+	go migrateOldLogs(OldContentLogDir)
+}
+
+// RegisterContentLogDirs pre-registers the content logger for every directory
+// named by the current gateway config (default dir + each channel_dirs route).
+// Registration is lazy on first write otherwise, which left freshly restarted
+// route directories invisible to QueryContentLog until something wrote to
+// them. Called at startup and after every gateway config swap.
+func RegisterContentLogDirs() {
+	defaultDir, routes := gateway.ResolveContentLogRoutes()
+	if defaultDir != "" {
+		_ = getContentLogger(defaultDir)
+	}
+	for _, r := range routes {
+		_ = getContentLogger(r.Dir)
+	}
+}
+
+// getContentLogger returns the single writer instance for dir, creating the
+// directory and registering a new logger on first use.
+func getContentLogger(dir string) *ContentLogger {
+	contentLoggerMu.Lock()
+	if dir == globalContentLogger.dir {
+		if _, ok := contentLoggerRegistry[dir]; !ok {
+			contentLoggerRegistry[dir] = globalContentLogger
+		}
+		contentLoggerMu.Unlock()
+		return globalContentLogger
+	}
+	if cl, ok := contentLoggerRegistry[dir]; ok {
+		contentLoggerMu.Unlock()
+		return cl
+	}
+	contentLoggerMu.Unlock()
+	// MkdirAll 在锁外执行：卡顿的文件系统（vboxsf/网络盘）不能阻塞全局
+	// 注册表锁；double-check 回锁后再插一次防止并发重复注册。
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		common.SysLog("content_logger: failed to create dir: " + err.Error())
+	}
+	contentLoggerMu.Lock()
+	defer contentLoggerMu.Unlock()
+	if cl, ok := contentLoggerRegistry[dir]; ok {
+		return cl
+	}
+	cl := &ContentLogger{
+		dir:     dir,
+		maxSize: int64(DefaultMaxSizeMB) * 1024 * 1024,
+	}
+	contentLoggerRegistry[dir] = cl
+	return cl
+}
+
+// allContentLoggers returns every registered logger, one per directory.
+func allContentLoggers() []*ContentLogger {
+	contentLoggerMu.Lock()
+	defer contentLoggerMu.Unlock()
+	out := make([]*ContentLogger, 0, len(contentLoggerRegistry))
+	for _, cl := range contentLoggerRegistry {
+		out = append(out, cl)
+	}
+	return out
+}
+
+// ContentLoggerFor resolves the target directory for a channel and returns
+// its logger. Rules come from the gateway yaml logs section
+// (gateway.ResolveContentLogRoutes): exact channel-name rules first, then
+// channel-type rules; no match falls back to the default directory (yaml
+// content_dir, else the startup default). The directory is created on first
+// use.
+func ContentLoggerFor(channelName string, channelType int) *ContentLogger {
+	defaultDir, routes := gateway.ResolveContentLogRoutes()
+	for _, r := range routes {
+		if r.Name != "" && r.Name == channelName {
+			return getContentLogger(r.Dir)
+		}
+	}
+	for _, r := range routes {
+		if r.ChannelType != 0 && r.ChannelType == channelType {
+			return getContentLogger(r.Dir)
+		}
+	}
+	if defaultDir != "" {
+		return getContentLogger(defaultDir)
+	}
+	return globalContentLogger
 }
 
 // migrateOldLogs moves files from the legacy directory to the new directory.
-func migrateOldLogs() {
-	oldDir := OldContentLogDir
+// A lock file in the destination serializes HA blue/green containers starting
+// concurrently against the same shared directories; the loser skips (the
+// winner migrates everything). Failure leaves the old directory registered so
+// leftover files stay queryable.
+func migrateOldLogs(oldDir string) {
 	newDir := globalContentLogger.dir
 	if oldDir == newDir {
 		return
 	}
+	unlock, ok := acquireMigrationLock(newDir)
+	if !ok {
+		common.SysLog("content_logger: migration lock held by another instance, skipping migration of " + oldDir)
+		return
+	}
+	defer unlock()
+
 	entries, err := os.ReadDir(oldDir)
 	if err != nil {
 		return
@@ -167,24 +282,75 @@ func migrateOldLogs() {
 	if count > 0 {
 		common.SysLog(fmt.Sprintf("content_logger: migrated %d file(s) from %s to %s", count, oldDir, newDir))
 	}
+	// 迁移后旧目录仍有残留（迁移失败或同名跳过）时必须注册进查询注册表，
+	// 否则其中历史条目查不到。
+	if leftover, err := os.ReadDir(oldDir); err == nil {
+		for _, entry := range leftover {
+			if !entry.IsDir() {
+				_ = getContentLogger(oldDir)
+				break
+			}
+		}
+	}
 }
 
-// moveFile tries os.Rename and falls back to copy+delete for cross-device moves.
+// acquireMigrationLock takes a non-blocking exclusive flock on
+// <dir>/.migration.lock. Returns (nil, false) when another process holds the
+// lock. The lock file itself is removed on release; the stale-lock risk is
+// nil because flock releases automatically when the holder dies.
+func acquireMigrationLock(dir string) (func(), bool) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		common.SysLog("content_logger: migration lock: mkdir: " + err.Error())
+		return nil, false
+	}
+	lockPath := filepath.Join(dir, ".migration.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		common.SysLog("content_logger: migration lock: open: " + err.Error())
+		return nil, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, false
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		_ = os.Remove(lockPath)
+	}, true
+}
+
+// moveFile tries os.Rename and falls back to copy+rename for cross-device
+// moves. The copy targets a ".migrating" temp file next to dst and is renamed
+// into place only after success, so a failed copy never leaves a truncated
+// dst that a later os.Stat-based skip would mistake for a completed migration.
 func moveFile(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
+	tmp := dst + ".migrating"
 	sf, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer sf.Close()
-	df, err := os.Create(dst)
+	df, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
-	defer df.Close()
 	if _, err := io.Copy(df, sf); err != nil {
+		_ = df.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := df.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	// tmp 与 dst 同目录同设备，rename 不会 EXDEV 失败；源文件在 rename
+	// 成功后才删除。
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Remove(src)
@@ -202,7 +368,9 @@ func (cl *ContentLogger) effectiveMaxSize() int64 {
 // RecordContentLog saves a ContentLogEntry. Safe for concurrent use.
 // ---------------------------------------------------------------------------
 
-func RecordContentLog(entry *ContentLogEntry) {
+// RecordContentLog saves a ContentLogEntry to the directory routed for its
+// channel (see ContentLoggerFor). Safe for concurrent use.
+func RecordContentLog(entry *ContentLogEntry, channelName string, channelType int) {
 	if entry == nil {
 		return
 	}
@@ -215,7 +383,7 @@ func RecordContentLog(entry *ContentLogEntry) {
 	// 已合并的聚合 JSON 与非流式 JSON 不含 `data:` 帧,不会被误判。
 	mergeRawSSEBodies(entry)
 
-	cl := globalContentLogger
+	cl := ContentLoggerFor(channelName, channelType)
 
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
@@ -260,27 +428,36 @@ func RecordContentLog(entry *ContentLogEntry) {
 //
 // Lookup strategy: extract the UTC timestamp embedded in the request_id prefix,
 // narrow candidate files (.log and .log.gz) to a small window around that
-// timestamp, and scan only those with grep/zgrep. If the entry is not found
-// in that window, return not-found — we do not scan every archived file, which
-// used to make queries hang for a long time before returning "not found".
+// timestamp, and scan only those with grep/zgrep. Every registered directory
+// (default + per-channel routes) is probed independently; the first hit wins.
+// If the entry is not found in that window, return not-found — we do not scan
+// every archived file, which used to make queries hang for a long time before
+// returning "not found".
 // ---------------------------------------------------------------------------
 func QueryContentLog(requestID string) (*ContentLogEntry, error) {
 	if requestID == "" {
 		return nil, fmt.Errorf("empty request_id")
 	}
-	cl := globalContentLogger
-	cl.mu.Lock()
-	if cl.currentFile != nil && cl.writer != nil {
-		_ = cl.writer.Flush()
+	for _, cl := range allContentLoggers() {
+		cl.mu.Lock()
+		if cl.currentFile != nil && cl.writer != nil {
+			_ = cl.writer.Flush()
+		}
+		cl.mu.Unlock()
 	}
-	cl.mu.Unlock()
 
 	prefix := []byte(`"request_id":"` + requestID + `"`)
+	reqTs, ok := extractRequestIdTimestamp(requestID)
+	if !ok {
+		return nil, nil
+	}
 
 	// Narrow candidate files by the timestamp embedded in the request_id and
 	// scan only that small window. No whole-archive fallback.
-	if reqTs, ok := extractRequestIdTimestamp(requestID); ok {
-		return cl.queryByTimestamp(reqTs, prefix, requestID), nil
+	for _, cl := range allContentLoggers() {
+		if entry := cl.queryByTimestamp(reqTs, prefix, requestID); entry != nil {
+			return entry, nil
+		}
 	}
 	return nil, nil
 }

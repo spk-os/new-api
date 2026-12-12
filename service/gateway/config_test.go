@@ -664,3 +664,98 @@ func TestParseAndValidate_DailyTokenMax(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1.5, cfg.Providers["zen"].DailyTokenMax, "fractional W must survive parsing")
 }
+
+// TestParseAndValidate_ContentLogDirs covers the logs.channel_dirs rule
+// grammar: valid name and type: rules parse; malformed rules (no `=`, empty
+// match, relative dir, bare `/`, non-integer type) are rejected at save time.
+func TestParseAndValidate_ContentLogDirs(t *testing.T) {
+	resetGlobalState(t)
+	valid := strings.Replace(validYAML, "providers:", `logs:
+  content_dir: /data/ops/logs/new-api
+  channel_dirs:
+    - win_local=/data/security/ops/logs/new-api
+    - type:60=/data/deveco-logs
+providers:`, 1)
+	cfg, err := ParseAndValidate(valid)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.ContentLog)
+	assert.Equal(t, "/data/ops/logs/new-api", cfg.ContentLog.ContentDir)
+	require.Len(t, cfg.ContentLog.ChannelDirs, 2)
+	assert.Equal(t, "win_local=/data/security/ops/logs/new-api", cfg.ContentLog.ChannelDirs[0])
+	assert.Equal(t, "type:60=/data/deveco-logs", cfg.ContentLog.ChannelDirs[1])
+
+	// Absent logs section stays nil (no routing).
+	resetGlobalState(t)
+	cfg, err = ParseAndValidate(validYAML)
+	require.NoError(t, err)
+	assert.Nil(t, cfg.ContentLog)
+
+	for _, tc := range []struct {
+		name    string
+		rule    string
+		msgPart string
+	}{
+		{"missing equals", "win_local", "logs.channel_dirs[0]"},
+		{"empty match", "=/data/logs", "logs.channel_dirs[0]"},
+		{"relative dir", "win_local=data/logs", "logs.channel_dirs[0] dir must be an absolute path"},
+		{"bare slash dir", "win_local=/", "logs.channel_dirs[0] dir must be an absolute path"},
+		{"non-integer type", "type:abc=/data/logs", "logs.channel_dirs[0] type match must be an integer"},
+		{"zero type", "type:0=/data/logs", "logs.channel_dirs[0] type match must be > 0"},
+		{"negative type", "type:-1=/data/logs", "logs.channel_dirs[0] type match must be > 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetGlobalState(t)
+			src := strings.Replace(validYAML, "providers:", "logs:\n  channel_dirs:\n    - "+tc.rule+"\nproviders:", 1)
+			_, err := ParseAndValidate(src)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.msgPart)
+		})
+	}
+
+	// logs.content_dir 与规则目录同校验：非空时必须是绝对路径且非裸 /。
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr bool
+	}{
+		{"abs path ok", "/data/ops/logs/new-api", false},
+		{"relative rejected", "data/logs", true},
+		{"bare slash rejected", "/", true},
+	} {
+		t.Run("content_dir "+tc.name, func(t *testing.T) {
+			resetGlobalState(t)
+			src := strings.Replace(validYAML, "providers:", "logs:\n  content_dir: "+tc.content+"\nproviders:", 1)
+			_, err := ParseAndValidate(src)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "logs.content_dir must be an absolute path")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestResolveContentLogRoutes covers the runtime resolution helper: absent
+// config/section yields no defaults, valid rules split into name and type
+// routes in priority order.
+func TestResolveContentLogRoutes(t *testing.T) {
+	resetGlobalState(t)
+	defaultDir, routes := ResolveContentLogRoutes()
+	assert.Empty(t, defaultDir)
+	assert.Empty(t, routes)
+
+	cfg, err := ParseAndValidate(strings.Replace(validYAML, "providers:", `logs:
+  content_dir: /data/ops/logs/new-api
+  channel_dirs:
+    - win_local=/data/security/ops/logs/new-api
+    - type:60=/data/deveco-logs
+providers:`, 1))
+	require.NoError(t, err)
+	SetConfig(cfg)
+	defaultDir, routes = ResolveContentLogRoutes()
+	assert.Equal(t, "/data/ops/logs/new-api", defaultDir)
+	require.Len(t, routes, 2)
+	assert.Equal(t, ContentLogRoute{Name: "win_local", Dir: "/data/security/ops/logs/new-api"}, routes[0])
+	assert.Equal(t, ContentLogRoute{ChannelType: 60, Dir: "/data/deveco-logs"}, routes[1])
+}

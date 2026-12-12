@@ -41,6 +41,30 @@ type GatewayYaml struct {
 	// = explicitly disabled for that provider; absent = inherit global).
 	// Empty/nil globally = feature off, zero behavior change.
 	DailyTokenTiers []float64 `yaml:"daily_token_tiers"`
+
+	// ContentLog routes content logs to per-channel directories. Absent/nil
+	// means no routing: all content logs go to the directory resolved at
+	// startup (CONTENT_LOG_DIR env or the compiled-in default).
+	ContentLog *ContentLogConfig `yaml:"logs"`
+}
+
+// ContentLogConfig configures content log directory routing. Top-level
+// `logs:` section; takes effect after every SaveConfig/hot-reload (no
+// restart needed).
+type ContentLogConfig struct {
+	// ContentDir is the default directory: requests that match no
+	// channel_dirs rule are written here. Empty string = keep the default
+	// resolved by InitContentLogger (CONTENT_LOG_DIR env or the compiled-in
+	// ContentLogDir constant).
+	ContentDir string `yaml:"content_dir"`
+	// ChannelDirs routes content logs to a dedicated directory per channel,
+	// one "match=dir" rule per line. Two match forms are supported:
+	//   "win_local=/data/security/ops/logs/new-api"  exact channel-name match
+	//   "type:60=/data/deveco-logs"                  channel type number
+	// Parse order is priority: exact-name rules first, then type: rules
+	// (each group in config order; first match wins). Directories must
+	// start with /.
+	ChannelDirs []string `yaml:"channel_dirs"`
 }
 
 // AlarmConfig - token usage alarm thresholds and notification channel.

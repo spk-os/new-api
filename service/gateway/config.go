@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,7 +79,16 @@ func GetConfig() *GatewayYaml {
 
 func swapGlobalConfig(cfg *GatewayYaml) {
 	globalConfig.Store(cfg)
+	if OnConfigSwap != nil {
+		OnConfigSwap()
+	}
 }
+
+// OnConfigSwap, when set, is invoked after every config swap (SaveConfig,
+// PersistYamlText, HotReloadConfig, HandleGatewayOptionUpdate, watcher).
+// main.go injects service-side re-registration here; gateway cannot import
+// service (import cycle).
+var OnConfigSwap func()
 
 func SetConfig(cfg *GatewayYaml) {
 	globalConfig.Store(cfg)
@@ -300,7 +310,82 @@ func validate(cfg *GatewayYaml) error {
 			return fmt.Errorf("gateway config: model_name_mapping[%d] replacement: %v", i, err)
 		}
 	}
+
+	// logs.channel_dirs rules — each must be exactly "match=dir" with a
+	// non-empty match and an absolute directory. The match is either an
+	// exact channel name or "type:<number>" (>0). An absent/nil logs
+	// section is valid (no routing). logs.content_dir, when set, must be an
+	// absolute path (same rule as the rule dirs).
+	if cfg.ContentLog != nil {
+		if cd := strings.TrimSpace(cfg.ContentLog.ContentDir); cd != "" {
+			if !strings.HasPrefix(cd, "/") || cd == "/" {
+				return fmt.Errorf("gateway config: logs.content_dir must be an absolute path, got %q", cfg.ContentLog.ContentDir)
+			}
+		}
+		for i, rule := range cfg.ContentLog.ChannelDirs {
+			match, dir, ok := strings.Cut(rule, "=")
+			if !ok {
+				return fmt.Errorf("gateway config: logs.channel_dirs[%d] must be \"match=dir\", got %q", i, rule)
+			}
+			if strings.TrimSpace(match) == "" {
+				return fmt.Errorf("gateway config: logs.channel_dirs[%d] match must be non-empty, got %q", i, rule)
+			}
+			if !strings.HasPrefix(dir, "/") || dir == "/" {
+				return fmt.Errorf("gateway config: logs.channel_dirs[%d] dir must be an absolute path, got %q", i, rule)
+			}
+			if t, isType := strings.CutPrefix(match, "type:"); isType {
+				n, err := strconv.Atoi(t)
+				if err != nil {
+					return fmt.Errorf("gateway config: logs.channel_dirs[%d] type match must be an integer, got %q", i, rule)
+				}
+				// type:0 恒不匹配（0 是“无 type 规则”哨兵），进来即静默失效，
+				// 保存时就拒绝。
+				if n <= 0 {
+					return fmt.Errorf("gateway config: logs.channel_dirs[%d] type match must be > 0, got %q", i, rule)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// ContentLogRoute is one resolved channel_dirs rule from the gateway yaml
+// logs section. Name non-empty means an exact channel-name match;
+// ChannelType non-zero means a channel-type match.
+type ContentLogRoute struct {
+	Name        string
+	ChannelType int
+	Dir         string
+}
+
+// ResolveContentLogRoutes returns the content log directory routing resolved
+// from the current gateway config: the default directory plus the channel
+// rules. defaultDir is "" and routes is empty when there is no config or no
+// logs section — callers then keep the startup default (CONTENT_LOG_DIR env
+// or the compiled-in constant). Resolve order is priority: name rules first,
+// then type rules.
+func ResolveContentLogRoutes() (defaultDir string, routes []ContentLogRoute) {
+	cfg := GetConfig()
+	if cfg == nil || cfg.ContentLog == nil {
+		return "", nil
+	}
+	defaultDir = strings.TrimSpace(cfg.ContentLog.ContentDir)
+	for _, rule := range cfg.ContentLog.ChannelDirs {
+		match, dir, ok := strings.Cut(rule, "=")
+		if !ok || !strings.HasPrefix(dir, "/") || dir == "/" {
+			continue // validate already rejects this at save time
+		}
+		if t, isType := strings.CutPrefix(match, "type:"); isType {
+			n, err := strconv.Atoi(t)
+			if err != nil {
+				continue
+			}
+			routes = append(routes, ContentLogRoute{ChannelType: n, Dir: dir})
+		} else {
+			routes = append(routes, ContentLogRoute{Name: match, Dir: dir})
+		}
+	}
+	return defaultDir, routes
 }
 
 func validateGroup(name string, g *StrategyGroup, cfg *GatewayYaml) error {

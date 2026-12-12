@@ -45,6 +45,7 @@ services:
       - shared_data:/data
       - /root/share/logs/llm/new-api/blue:/app/logs
       - /root/share/ops/logs/new-api:/root/share/ops/logs/new-api
+      - /data/ops/logs/new-api:/data/ops/logs/new-api
     environment:
       - SQL_DSN=postgresql://${PG_USER:-spk}:${PG_PASSWORD:?PG_PASSWORD must be loaded by gateway-lifecycle.sh}@${PG_HOST:-spk-pg-prod}:${PG_PORT:-5432}/${PG_DB:-new-api}
       - REDIS_CONN_STRING=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be loaded by gateway-lifecycle.sh}@${REDIS_HOST:-spk-redis-prod}:${REDIS_PORT:-6379}/0
@@ -79,6 +80,7 @@ services:
       - shared_data:/data
       - /root/share/logs/llm/new-api/green:/app/logs
       - /root/share/ops/logs/new-api:/root/share/ops/logs/new-api
+      - /data/ops/logs/new-api:/data/ops/logs/new-api
     environment:
       - SQL_DSN=postgresql://${PG_USER:-spk}:${PG_PASSWORD:?PG_PASSWORD must be loaded by gateway-lifecycle.sh}@${PG_HOST:-spk-pg-prod}:${PG_PORT:-5432}/${PG_DB:-new-api}
       - REDIS_CONN_STRING=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be loaded by gateway-lifecycle.sh}@${REDIS_HOST:-spk-redis-prod}:${REDIS_PORT:-6379}/0
