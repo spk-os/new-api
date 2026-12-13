@@ -70,6 +70,11 @@ func loopConfig() *gateway.AlarmConfig {
 func runLoop(t *testing.T, alarm *gateway.AlarmConfig) (advance func(d time.Duration), now func() time.Time) {
 	t.Helper()
 	swapGatewayConfigForTest(t, &gateway.GatewayYaml{Alarm: alarm})
+	// Silence real alarm dispatch so tests never reach the alarm center or
+	// Feishu; loop-detect cases assert on window state, not on delivery.
+	prevLoopDispatch := loopAlarmDispatch
+	loopAlarmDispatch = func(webhookURL, title, detail string, ev alarmEvent) {}
+	t.Cleanup(func() { loopAlarmDispatch = prevLoopDispatch })
 	base := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
 	cur := base
 	loopNowFunc = func() time.Time { return cur }
@@ -373,4 +378,62 @@ func TestLoopDetect_FractionalSizeDiffPctRespected(t *testing.T) {
 	c = loopCtx(client, "req5", 10005, loopNowFunc().Add(-100*time.Millisecond))
 	checkLoopCall(c, 7, loopNowFunc().Unix(), loopParams(model, 60000))
 	assert.Equal(t, 1, sleepCalls, "0.05%% diff must be blocked under a 0.2%% threshold")
+}
+
+// TestLoopDetect_DispatchEventsProvePayload verifies the loop detect/block
+// alarm points carry the frozen alarm-center contract: type, stable
+// fingerprint, and string labels.
+func TestLoopDetect_DispatchEventsProvePayload(t *testing.T) {
+	resetLoopState()
+	resetAlarmState()
+	advance, _ := runLoop(t, loopConfig())
+
+	var mu sync.Mutex
+	var events []alarmEvent
+	var titles []string
+	prevLoopDispatch := loopAlarmDispatch
+	loopAlarmDispatch = func(webhookURL, title, detail string, ev alarmEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, ev)
+		titles = append(titles, title)
+	}
+	t.Cleanup(func() { loopAlarmDispatch = prevLoopDispatch })
+
+	// The 4th hit reaches the block branch, which sleeps LoopSleepMs (180s in
+	// loopConfig) — stub it out like the other block-phase cases so the test
+	// does not really sleep.
+	var sleepCalls int
+	loopSleepFunc = func(c *gin.Context, d time.Duration) { sleepCalls++ }
+	t.Cleanup(func() { loopSleepFunc = loopSleepProduction })
+
+	const client, model = "payload-tool", "gpt-4"
+	for i := 0; i < 3; i++ {
+		advance(100 * time.Millisecond)
+		c := loopCtx(client, "req", 10000, loopNowFunc().Add(-100*time.Millisecond))
+		checkLoopCall(c, 7, loopNowFunc().Unix(), loopParams(model, 60000))
+	}
+	require.True(t, windowOf(t, client, model).flagged)
+
+	advance(100 * time.Millisecond)
+	c := loopCtx(client, "req4", 10000, loopNowFunc().Add(-100*time.Millisecond))
+	checkLoopCall(c, 7, loopNowFunc().Unix(), loopParams(model, 60000))
+	require.Equal(t, 1, sleepCalls, "the 4th matching hit must reach the block branch")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, events, 2, "learn + block must each dispatch one alarm")
+	detect, block := events[0], events[1]
+	assert.Equal(t, "loop_detect", detect.Type)
+	assert.Equal(t, "new-api:loop_detect:user7:ch1", detect.Fingerprint)
+	assert.Equal(t, "new-api", detect.Labels["service_id"])
+	assert.Equal(t, "7", detect.Labels["user_id"])
+	assert.Equal(t, "gpt-4", detect.Labels["model"])
+	assert.Equal(t, "1", detect.Labels["channel_id"])
+	assert.Equal(t, "tk", detect.Labels["token_name"])
+	assert.Equal(t, "loop_block", block.Type)
+	assert.Equal(t, "new-api:loop_block:user7:ch1", block.Fingerprint)
+	assert.Equal(t, "new-api", block.Labels["service_id"])
+	assert.Equal(t, "循环调用异常检测 - 检测到异常模式", titles[0])
+	assert.Equal(t, "循环调用异常检测 - 拦截并 sleep", titles[1])
 }

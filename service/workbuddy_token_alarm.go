@@ -9,6 +9,7 @@ package service
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -24,9 +25,10 @@ const (
 )
 
 // workbuddyAlarmDispatch 可在测试中替换以捕获告警内容（模式同 deveco_token_alarm 的 devEcoAlarmDispatch）。
-var workbuddyAlarmDispatch = dispatchFeishuAlarm
+var workbuddyAlarmDispatch = dispatchAlarm
 
-// AlarmWorkBuddyTokenExpiry 在 workbuddy 渠道凭证无法自动续期时发飞书告警。
+// AlarmWorkBuddyTokenExpiry 在 workbuddy 渠道凭证无法自动续期时发告警
+// （先统一告警中心，ingest 失败回落飞书兜底）。
 // 非 workbuddy 渠道调用是 no-op；同类告警 1h 内去重。
 func AlarmWorkBuddyTokenExpiry(c *gin.Context, reason string) {
 	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) != constant.ChannelTypeWorkBuddy {
@@ -39,12 +41,21 @@ func AlarmWorkBuddyTokenExpiry(c *gin.Context, reason string) {
 	if cfg := gateway.GetConfig(); cfg != nil && cfg.Alarm != nil {
 		webhook = cfg.Alarm.FeishuWebhook
 	}
+	channelId := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+	channelName := common.GetContextKeyString(c, constant.ContextKeyChannelName)
 	detail := fmt.Sprintf(
 		"类型: workbuddy 凭证无法自动续期\n原因: %s\n渠道ID: %d\n渠道名: %s\n时间: %s\n处理: 在 Windows 端 WorkBuddy 重新登录后重新导出凭据 JSON 更新渠道 key；该渠道由其他渠道故障转移兜底",
 		reason,
-		common.GetContextKeyInt(c, constant.ContextKeyChannelId),
-		common.GetContextKeyString(c, constant.ContextKeyChannelName),
+		channelId,
+		channelName,
 		time.Now().Format("2006-01-02 15:04:05"),
 	)
-	workbuddyAlarmDispatch(webhook, "WorkBuddy 渠道 Token 过期告警", detail)
+	workbuddyAlarmDispatch(webhook, "WorkBuddy 渠道 Token 过期告警", detail, alarmEvent{
+		Type:        "workbuddy_token_expired",
+		Fingerprint: "new-api:workbuddy_token_expired:ch" + strconv.Itoa(channelId),
+		Labels:      channelAlarmLabels(channelId, channelName),
+		Details: map[string]any{
+			"reason": reason,
+		},
+	})
 }

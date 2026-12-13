@@ -25,6 +25,7 @@ package service
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -208,7 +209,17 @@ func checkLoopCall(c *gin.Context, userId int, createdAt int64, params model.Rec
 						w.baseSize,
 						userId, params.ChannelId, params.TokenName, requestId,
 					)
-					dispatchFeishuAlarm(alarm.FeishuWebhook, "循环调用异常检测 - 检测到异常模式", detail)
+					loopAlarmDispatch(alarm.FeishuWebhook, "循环调用异常检测 - 检测到异常模式", detail, alarmEvent{
+						Type:        "loop_detect",
+						Fingerprint: "new-api:loop_detect:user" + strconv.Itoa(userId) + ":ch" + strconv.Itoa(params.ChannelId),
+						Labels:      tokenAlarmLabels(userId, params),
+						Details: map[string]any{
+							"client":            client,
+							"rule":              fmt.Sprintf("%d分钟内 >=%d 次, 单请求 token >=%d, 响应 <%dms, 请求大小差异 <%v%%", windowMs/60000, minHits, alarm.LoopMinTokens, alarm.LoopMaxRespMs, alarm.LoopSizeDiffPct),
+							"learned_base_size": w.baseSize,
+							"request_id":        requestId,
+						},
+					})
 				}
 			}
 		}
@@ -252,7 +263,20 @@ func checkLoopCall(c *gin.Context, userId int, createdAt int64, params model.Rec
 			sleepMs, client, modelName, totalTokens, reqSize, w.baseSize, diffPct,
 			userId, params.ChannelId, params.TokenName, requestId,
 		)
-		dispatchFeishuAlarm(alarm.FeishuWebhook, "循环调用异常检测 - 拦截并 sleep", detail)
+		loopAlarmDispatch(alarm.FeishuWebhook, "循环调用异常检测 - 拦截并 sleep", detail, alarmEvent{
+			Type:        "loop_block",
+			Fingerprint: "new-api:loop_block:user" + strconv.Itoa(userId) + ":ch" + strconv.Itoa(params.ChannelId),
+			Labels:      tokenAlarmLabels(userId, params),
+			Details: map[string]any{
+				"client":        client,
+				"sleep_ms":      sleepMs,
+				"tokens":        totalTokens,
+				"request_size":  reqSize,
+				"base_size":     w.baseSize,
+				"size_diff_pct": diffPct,
+				"request_id":    requestId,
+			},
+		})
 	}
 	if alarm.LoopSleepMs > 0 {
 		loopSleepFunc(c, time.Duration(alarm.LoopSleepMs)*time.Millisecond)

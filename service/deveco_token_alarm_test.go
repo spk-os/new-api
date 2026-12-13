@@ -27,7 +27,7 @@ func TestAlarmDevEcoTokenExpiryGuardAndDedupe(t *testing.T) {
 
 	var dispatched []string
 	prev := devEcoAlarmDispatch
-	devEcoAlarmDispatch = func(webhookURL, title, detail string) {
+	devEcoAlarmDispatch = func(webhookURL, title, detail string, ev alarmEvent) {
 		dispatched = append(dispatched, title)
 	}
 	t.Cleanup(func() { devEcoAlarmDispatch = prev })
@@ -49,7 +49,7 @@ func TestAlarmDevEcoTokenExpiryDetailContent(t *testing.T) {
 
 	var gotTitle, gotDetail string
 	prev := devEcoAlarmDispatch
-	devEcoAlarmDispatch = func(webhookURL, title, detail string) {
+	devEcoAlarmDispatch = func(webhookURL, title, detail string, ev alarmEvent) {
 		gotTitle, gotDetail = title, detail
 	}
 	t.Cleanup(func() { devEcoAlarmDispatch = prev })
@@ -60,4 +60,26 @@ func TestAlarmDevEcoTokenExpiryDetailContent(t *testing.T) {
 	assert.Contains(t, gotDetail, "DevEco Code_9227")
 	assert.Contains(t, gotDetail, "jwtToken 已失效且服务端无法自动续期")
 	assert.Contains(t, gotDetail, "deveco-refresh")
+}
+
+func TestAlarmDevEcoTokenExpiryEventPayload(t *testing.T) {
+	alarmDedupeMap.Delete(devecoTokenAlarmKind)
+	t.Cleanup(func() { alarmDedupeMap.Delete(devecoTokenAlarmKind) })
+
+	var gotEv alarmEvent
+	var gotWebhook string
+	prev := devEcoAlarmDispatch
+	devEcoAlarmDispatch = func(webhookURL, title, detail string, ev alarmEvent) {
+		gotWebhook, gotEv = webhookURL, ev
+	}
+	t.Cleanup(func() { devEcoAlarmDispatch = prev })
+
+	AlarmDevEcoTokenExpiry(devecoAlarmTestContext(constant.ChannelTypeDevEco), "jwtToken 已失效")
+	require.Equal(t, "deveco_token_expired", gotEv.Type)
+	require.Equal(t, "new-api:deveco_token_expired:ch26", gotEv.Fingerprint)
+	require.Equal(t, "new-api", gotEv.Labels["service_id"])
+	assert.Equal(t, "26", gotEv.Labels["channel_id"])
+	assert.Equal(t, "DevEco Code_9227", gotEv.Labels["channel_name"])
+	assert.Equal(t, "jwtToken 已失效", gotEv.Details["reason"])
+	assert.Empty(t, gotWebhook, "yaml webhook 未配置时应传空串，由兜底逻辑决定目标")
 }
