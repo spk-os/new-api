@@ -37,6 +37,11 @@ preflight() {
   docker exec -e PGPASSWORD="$PG_PASSWORD" spk-pg-prod \
     psql -h 127.0.0.1 -U spk -d new-api -Atqc 'select 1' | grep -qx 1
   docker exec spk-redis-prod redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -qx PONG
+  # Docker 对缺失的 bind 源会自动建目录而非报错，索引文件一旦被误建为目录
+  # 网关读不到会话标题；此处只警告不阻塞。
+  if [[ ! -f /root/.codex/session_index.jsonl ]]; then
+    echo "WARN: /root/.codex/session_index.jsonl 不存在，codex 会话标题将不可用（Docker 会对缺失的 bind 源自动建目录，若已误建目录须先删）" >&2
+  fi
 }
 
 infra_network_stale() {

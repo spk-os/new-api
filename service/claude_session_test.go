@@ -23,11 +23,17 @@ import (
 func useClaudeSessionTestRoot(t *testing.T, root string) {
 	t.Helper()
 	previousRoot := claudeSessionProjectsRoot
+	// sync.Once 含 noCopy，不能保存/恢复值拷贝（go vet 拒绝）。
+	// 直接赋新 Once 即可：注入的路径非空，Once 体内短路，不会覆盖注入值。
+	claudeSessionProjectsRootOnce = sync.Once{}
 	claudeSessionProjectsRoot = root
 	previousCache := claudeSessionTitleCache
 	claudeSessionTitleCache = map[string]claudeSessionTitleEntry{}
 	t.Cleanup(func() {
 		claudeSessionProjectsRoot = previousRoot
+		// 恢复为新的空 Once：若 previousRoot 非空则首次调用短路返回它，
+		// 为空则重新走 home 懒解析，与测试前未消费 Once 的语义一致。
+		claudeSessionProjectsRootOnce = sync.Once{}
 		claudeSessionTitleCache = previousCache
 	})
 }
@@ -41,9 +47,35 @@ func writeSessionFile(t *testing.T, projectsRoot string, projectDir string, sess
 	return path
 }
 
+// useCodexSessionTestDir points the Codex index lookup at a temporary
+// ~/.codex directory (session_index.jsonl lives inside it).
+func useCodexSessionTestDir(t *testing.T, dir string) {
+	t.Helper()
+	previousDir := codexSessionIndexDir
+	// 同 useClaudeSessionTestRoot：不拷贝 Once，直接赋新的空 Once。
+	codexSessionIndexDirOnce = sync.Once{}
+	codexSessionIndexDir = dir
+	t.Cleanup(func() {
+		codexSessionIndexDir = previousDir
+		// 测试期间调用 codexIndexDir() 会消耗 Once；重置为新的空 Once
+		// 让生产路径的首次调用重新生效（非空则短路，空则重新懒解析 home）。
+		codexSessionIndexDirOnce = sync.Once{}
+	})
+}
+
+func writeCodexIndex(t *testing.T, codexDir string, lines ...string) string {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(codexDir, 0o755))
+	path := filepath.Join(codexDir, "session_index.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644))
+	return path
+}
+
 func TestResolveClaudeSessionTitleScansProjectDirs(t *testing.T) {
 	root := t.TempDir()
 	useClaudeSessionTestRoot(t, root)
+	// 密闭性：注入空 codex 目录，避免回退时读到宿主 ~/.codex。
+	useCodexSessionTestDir(t, t.TempDir())
 	// The munged cwd directory cannot be derived from the request, so both
 	// sessions must be found by scanning every project directory.
 	writeSessionFile(t, root, "-work-spk-os", "session-a",
@@ -62,6 +94,8 @@ func TestResolveClaudeSessionTitleScansProjectDirs(t *testing.T) {
 func TestResolveClaudeSessionTitlePrecedenceAndMissing(t *testing.T) {
 	root := t.TempDir()
 	useClaudeSessionTestRoot(t, root)
+	// 密闭性：断言 "" 的回退路径会查 codex 索引，注入空目录避免读到宿主。
+	useCodexSessionTestDir(t, t.TempDir())
 	// agentName is only a fallback: a later custom-title line wins, and a
 	// session without any title line resolves empty.
 	writeSessionFile(t, root, "-root", "session-both",
@@ -120,6 +154,8 @@ func TestClaudeTitleFromFileTailToleratesFailures(t *testing.T) {
 func TestClaudeSessionTitleCachesResults(t *testing.T) {
 	root := t.TempDir()
 	useClaudeSessionTestRoot(t, root)
+	// 密闭性：headless 负缓存路径会回退查 codex 索引。
+	useCodexSessionTestDir(t, t.TempDir())
 	path := writeSessionFile(t, root, "-root", "session-cache",
 		`{"type":"custom-title","customTitle":"first"}`,
 	)
@@ -153,10 +189,110 @@ func TestClaudeSessionTitleCachesResults(t *testing.T) {
 	require.Equal(t, 2, count)
 }
 
+// TestCodexSessionTitleFromIndex covers the Codex fallback: an exact id match
+// in ~/.codex/session_index.jsonl yields thread_name, and the last occurrence
+// wins when the same id appears on multiple lines.
+func TestCodexSessionTitleFromIndex(t *testing.T) {
+	codexDir := t.TempDir()
+	useCodexSessionTestDir(t, codexDir)
+	writeCodexIndex(t, codexDir,
+		`{"id":"01a26aac-6ecc-7253-8103-35ae1afb2c55","thread_name":"old name","updated_at":"2026-12-01T00:00:00Z"}`,
+		`{"id":"another-id","thread_name":"other session","updated_at":"2026-12-01T00:00:00Z"}`,
+		`{"id":"01a26aac-6ecc-7253-8103-35ae1afb2c55","thread_name":"hello 你可以做什么","updated_at":"2026-12-02T00:00:00Z"}`,
+	)
+
+	assert.Equal(t, "hello 你可以做什么",
+		codexSessionTitle("01a26aac-6ecc-7253-8103-35ae1afb2c55"))
+	// 无匹配 id / 非法 id 返回空。
+	assert.Equal(t, "", codexSessionTitle("no-such-id"))
+	assert.Equal(t, "", codexSessionTitle("../escape"))
+}
+
+// TestCodexSessionTitleEmptyThreadNameKeepsEarlierTitle pins the D6 fix: 同 id
+// 的后出现行 thread_name 为空时不得抹掉先前非空标题。
+func TestCodexSessionTitleEmptyThreadNameKeepsEarlierTitle(t *testing.T) {
+	codexDir := t.TempDir()
+	useCodexSessionTestDir(t, codexDir)
+	writeCodexIndex(t, codexDir,
+		`{"id":"01a26aac-6ecc-7253-8103-35ae1afb2c55","thread_name":"first title","updated_at":"2026-12-01T00:00:00Z"}`,
+		`{"id":"01a26aac-6ecc-7253-8103-35ae1afb2c55","thread_name":"","updated_at":"2026-12-02T00:00:00Z"}`,
+	)
+
+	assert.Equal(t, "first title",
+		codexSessionTitle("01a26aac-6ecc-7253-8103-35ae1afb2c55"))
+}
+
+// TestCodexSessionTitleMissingIndex pins that a missing or unreadable index
+// silently resolves as no-title.
+func TestCodexSessionTitleMissingIndex(t *testing.T) {
+	useCodexSessionTestDir(t, t.TempDir())
+	assert.Equal(t, "", codexSessionTitle("01a26aac-6ecc-7253-8103-35ae1afb2c55"))
+
+	// 目录不存在同样静默返回空。
+	useCodexSessionTestDir(t, filepath.Join(t.TempDir(), "does", "not", "exist"))
+	assert.Equal(t, "", codexSessionTitle("01a26aac-6ecc-7253-8103-35ae1afb2c55"))
+}
+
+// TestResolveClaudeSessionTitleFallsBackToCodex pins the "Claude first, Codex
+// fallback" order: a codex-only id resolves from the index, and when the same
+// id exists on both sides the Claude title wins.
+func TestResolveClaudeSessionTitleFallsBackToCodex(t *testing.T) {
+	root := t.TempDir()
+	useClaudeSessionTestRoot(t, root)
+	codexDir := t.TempDir()
+	useCodexSessionTestDir(t, codexDir)
+	writeCodexIndex(t, codexDir,
+		`{"id":"codex-only","thread_name":"codex title"}`,
+		`{"id":"both-sides","thread_name":"codex title"}`,
+	)
+
+	// Claude 未命中 → 回退 Codex 索引命中。
+	assert.Equal(t, "codex title", resolveClaudeSessionTitle("codex-only"))
+
+	// Claude 命中优先于 Codex。
+	writeSessionFile(t, root, "-root", "both-sides",
+		`{"type":"custom-title","customTitle":"claude title"}`,
+	)
+	assert.Equal(t, "claude title", resolveClaudeSessionTitle("both-sides"))
+
+	// 缓存统一覆盖两种来源：claudeSessionTitle 走同一条缓存路径。
+	assert.Equal(t, "codex title", claudeSessionTitle("codex-only"))
+	assert.Equal(t, "claude title", claudeSessionTitle("both-sides"))
+}
+
+// TestCodexSessionTitleTruncatedTailRead builds a >1MB index and proves the
+// tail read still finds the newest entry while the head entry is out of the
+// window.
+func TestCodexSessionTitleTruncatedTailRead(t *testing.T) {
+	codexDir := t.TempDir()
+	useCodexSessionTestDir(t, codexDir)
+	// 用小上限注入，避免写 1MB 文件的 IO；逻辑与生产上限完全一致。
+	previousMax := codexSessionIndexMaxBytes
+	codexSessionIndexMaxBytes = 1024
+	t.Cleanup(func() { codexSessionIndexMaxBytes = previousMax })
+
+	headEntry := `{"id":"head-id","thread_name":"out of window"}`
+	filler := strings.Repeat(`{"id":"filler","thread_name":"padding padding padding"}`+"\n", 40)
+	path := writeCodexIndex(t, codexDir,
+		headEntry,
+		filler,
+		`{"id":"tail-id","thread_name":"tail title"}`,
+	)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Greater(t, info.Size(), int64(codexSessionIndexMaxBytes), "fixture must exceed the injected cap")
+
+	assert.Equal(t, "tail title", codexSessionTitle("tail-id"))
+	// 头部条目已滑出尾部窗口，命中不了。
+	assert.Equal(t, "", codexSessionTitle("head-id"))
+}
+
 func TestClaudeSessionMiddlewareSetsContext(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	root := t.TempDir()
 	useClaudeSessionTestRoot(t, root)
+	// 密闭性：sid-alias 无标题会回退查 codex 索引。
+	useCodexSessionTestDir(t, t.TempDir())
 	writeSessionFile(t, root, "-work-spk-os-soft-basic-new-api", "sid-1",
 		`{"type":"custom-title","customTitle":"newapi-session-title"}`,
 	)
@@ -192,6 +328,8 @@ func TestClaudeSessionMiddlewareTruncatesOversizedSessionId(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	root := t.TempDir()
 	useClaudeSessionTestRoot(t, root)
+	// 密闭性：统一注入空 codex 目录，保持用例密闭。
+	useCodexSessionTestDir(t, t.TempDir())
 	// The on-disk file is named by the truncated id, proving the middleware
 	// looks up (and stores) the same value that gets persisted.
 	truncated := strings.Repeat("s", 64)
@@ -214,6 +352,8 @@ func TestClaudeSessionMiddlewareConcurrentRequests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	root := t.TempDir()
 	useClaudeSessionTestRoot(t, root)
+	// 密闭性：sid-headless 无标题会回退查 codex 索引。
+	useCodexSessionTestDir(t, t.TempDir())
 	writeSessionFile(t, root, "-root", "sid-cc",
 		`{"type":"custom-title","customTitle":"cc title"}`,
 	)
@@ -249,6 +389,8 @@ func TestResolveClaudeSessionTitleRejectsTraversalIds(t *testing.T) {
 	// The root does not exist: a lookup that tried to read a file would have
 	// had to traverse out of it, and any hit proves the guard was skipped.
 	useClaudeSessionTestRoot(t, filepath.Join(t.TempDir(), "does", "not", "exist"))
+	// 密闭性：UUID 合法 id 会透传到 codex 回退查询，注入空目录避免读到宿主。
+	useCodexSessionTestDir(t, t.TempDir())
 
 	malicious := []string{
 		"../../../../etc/passwd",
@@ -295,6 +437,8 @@ func TestValidClaudeSessionId(t *testing.T) {
 func TestClaudeSessionTitleCacheEvictsExpiredFirst(t *testing.T) {
 	root := t.TempDir()
 	useClaudeSessionTestRoot(t, root)
+	// 密闭性：统一注入空 codex 目录，保持用例密闭。
+	useCodexSessionTestDir(t, t.TempDir())
 	writeSessionFile(t, root, "-root", "live-session",
 		`{"type":"custom-title","customTitle":"live title"}`,
 	)

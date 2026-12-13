@@ -46,6 +46,11 @@ services:
       - /root/share/logs/llm/new-api/blue:/app/logs
       - /root/share/ops/logs/new-api:/root/share/ops/logs/new-api
       - /data/ops/logs/new-api:/data/ops/logs/new-api
+      # Claude 会话记录只读挂载，仅用于日志标题 enrichment；只读、缩小面已权衡接受。
+      - /root/.claude/projects:/root/.claude/projects:ro
+      # codex 原地追加写 session_index.jsonl（inode 不变），文件级 bind 不会失效；
+      # 整目录挂载会暴露 auth.json，故只挂索引文件。
+      - /root/.codex/session_index.jsonl:/root/.codex/session_index.jsonl:ro
     environment:
       - SQL_DSN=postgresql://${PG_USER:-spk}:${PG_PASSWORD:?PG_PASSWORD must be loaded by gateway-lifecycle.sh}@${PG_HOST:-spk-pg-prod}:${PG_PORT:-5432}/${PG_DB:-new-api}
       - REDIS_CONN_STRING=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be loaded by gateway-lifecycle.sh}@${REDIS_HOST:-spk-redis-prod}:${REDIS_PORT:-6379}/0
@@ -81,6 +86,11 @@ services:
       - /root/share/logs/llm/new-api/green:/app/logs
       - /root/share/ops/logs/new-api:/root/share/ops/logs/new-api
       - /data/ops/logs/new-api:/data/ops/logs/new-api
+      # Claude 会话记录只读挂载，仅用于日志标题 enrichment；只读、缩小面已权衡接受。
+      - /root/.claude/projects:/root/.claude/projects:ro
+      # codex 原地追加写 session_index.jsonl（inode 不变），文件级 bind 不会失效；
+      # 整目录挂载会暴露 auth.json，故只挂索引文件。
+      - /root/.codex/session_index.jsonl:/root/.codex/session_index.jsonl:ro
     environment:
       - SQL_DSN=postgresql://${PG_USER:-spk}:${PG_PASSWORD:?PG_PASSWORD must be loaded by gateway-lifecycle.sh}@${PG_HOST:-spk-pg-prod}:${PG_PORT:-5432}/${PG_DB:-new-api}
       - REDIS_CONN_STRING=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be loaded by gateway-lifecycle.sh}@${REDIS_HOST:-spk-redis-prod}:${REDIS_PORT:-6379}/0

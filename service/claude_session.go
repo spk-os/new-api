@@ -55,11 +55,22 @@ const (
 	claudeSessionIdMaxLen = 64
 )
 
+// codexSessionIndexMaxBytes bounds how much of the Codex
+// ~/.codex/session_index.jsonl is read. 当前实测约 34 行 5KB，但随会话
+// 增长；超过上限时只读尾部（索引追加写，新条目在尾部）。声明为 var
+// 以便测试注入小上限验证截断读逻辑。
+var codexSessionIndexMaxBytes int64 = 1024 * 1024
+
 var (
 	// claudeSessionProjectsRoot is the Claude projects directory to scan.
 	// Swapped in tests; resolved from the home directory on first use.
 	claudeSessionProjectsRoot     string
 	claudeSessionProjectsRootOnce sync.Once
+
+	// codexSessionIndexDir is the Codex directory holding session_index.jsonl.
+	// 与 claudeSessionProjectsRoot 同样的 sync.Once 模式；测试中直接替换。
+	codexSessionIndexDir     string
+	codexSessionIndexDirOnce sync.Once
 
 	claudeSessionTitleCacheMu sync.Mutex
 	claudeSessionTitleCache   = map[string]claudeSessionTitleEntry{}
@@ -82,6 +93,22 @@ func claudeProjectsRoot() string {
 		claudeSessionProjectsRoot = filepath.Join(home, ".claude", "projects")
 	})
 	return claudeSessionProjectsRoot
+}
+
+// codexIndexDir returns the Codex directory that holds session_index.jsonl
+// (~/.codex)。与 claudeProjectsRoot 相同的懒解析模式，测试中直接注入。
+func codexIndexDir() string {
+	codexSessionIndexDirOnce.Do(func() {
+		if codexSessionIndexDir != "" {
+			return
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return
+		}
+		codexSessionIndexDir = filepath.Join(home, ".codex")
+	})
+	return codexSessionIndexDir
 }
 
 // ClaudeSessionMiddleware resolves the Claude Code session title for relay
@@ -171,29 +198,93 @@ func validClaudeSessionId(sessionId string) bool {
 }
 
 // resolveClaudeSessionTitle scans the Claude project directories for
-// <sessionId>.jsonl and extracts the last title from its tail.
+// <sessionId>.jsonl and extracts the last title from its tail. Claude 项目
+// 未命中时回退查 Codex 的 ~/.codex/session_index.jsonl（顺序固定：
+// 先 Claude 后 Codex），同一 session id 两边都有标题时以 Claude 为准。
 func resolveClaudeSessionTitle(sessionId string) string {
 	if !validClaudeSessionId(sessionId) {
 		return ""
 	}
 	root := claudeProjectsRoot()
-	if root == "" {
+	if root != "" {
+		if dirs, err := os.ReadDir(root); err == nil {
+			for _, dir := range dirs {
+				if !dir.IsDir() {
+					continue
+				}
+				path := filepath.Join(root, dir.Name(), sessionId+".jsonl")
+				if title := claudeTitleFromFileTail(root, path); title != "" {
+					return title
+				}
+			}
+		}
+	}
+	// Claude 项目未命中（根目录缺失/无匹配文件），回退查 Codex 索引。
+	return codexSessionTitle(sessionId)
+}
+
+// codexSessionTitle looks up the Codex session title from the single-file
+// index ~/.codex/session_index.jsonl：每行一个 JSON
+// {"id":"<uuid>","thread_name":"<标题>","updated_at":"..."}，按 id 精确匹配，
+// 多行同 id 时取最后一个非空 thread_name，空值行不覆盖先前命中。文件超过
+// codexSessionIndexMaxBytes 时只读尾部（索引按追加写，越新的条目越靠后）。
+// 所有错误静默返回 ""——这是 enrichment，不是阻塞步骤。
+func codexSessionTitle(sessionId string) string {
+	if !validClaudeSessionId(sessionId) {
 		return ""
 	}
-	dirs, err := os.ReadDir(root)
+	dir := codexIndexDir()
+	if dir == "" {
+		return ""
+	}
+	path := filepath.Join(dir, "session_index.jsonl")
+	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
-	for _, dir := range dirs {
-		if !dir.IsDir() {
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return ""
+	}
+	// 与 claudeTailOffset 同思路：小文件整体读，大文件只取尾部。
+	// 按实际读取大小分配缓冲，避免小索引也固定分配 1MB。
+	size := min(info.Size(), codexSessionIndexMaxBytes)
+	buf := make([]byte, size)
+	offset := max(info.Size()-codexSessionIndexMaxBytes, 0)
+	read, err := file.ReadAt(buf, offset)
+	if read <= 0 && err != nil {
+		return ""
+	}
+	return codexTitleFromIndexTail(buf[:read], sessionId)
+}
+
+// codexTitleFromIndexTail extracts the last thread_name whose id equals
+// sessionId from the raw index tail: 同 id 多行时取最后一个非空
+// thread_name，空值行不覆盖先前命中。尾部截断导致的首行半行 JSON 解析失败
+// 会被逐行跳过，不影响后续完整行。
+func codexTitleFromIndexTail(tail []byte, sessionId string) string {
+	title := ""
+	for line := range strings.SplitSeq(string(tail), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
 			continue
 		}
-		path := filepath.Join(root, dir.Name(), sessionId+".jsonl")
-		if title := claudeTitleFromFileTail(root, path); title != "" {
-			return title
+		var parsed struct {
+			Id         string `json:"id"`
+			ThreadName string `json:"thread_name"`
+		}
+		if err := common.Unmarshal([]byte(line), &parsed); err != nil {
+			continue
+		}
+		// 仅当后出现的同 id 行携带非空 thread_name 才覆盖，防止
+		// 空 thread_name 行抹掉先前已命中的标题。
+		if parsed.Id == sessionId && parsed.ThreadName != "" {
+			title = parsed.ThreadName
 		}
 	}
-	return ""
+	return title
 }
 
 // claudeTitleFromFileTail reads the file tail and returns the last
