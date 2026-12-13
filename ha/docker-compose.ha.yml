@@ -46,6 +46,9 @@ services:
       - /root/share/logs/llm/new-api/blue:/app/logs
       - /root/share/ops/logs/new-api:/root/share/ops/logs/new-api
       - /data/ops/logs/new-api:/data/ops/logs/new-api
+      # logs.channel_dirs 路由目录（网关 yaml 配置的 win_local）：每个路由目录
+      # 必须在此有同名 bind，否则会写进 shared_data volume 内部、宿主不可见。
+      - /data/security/ops/logs:/data/security/ops/logs
       # Claude 会话记录只读挂载，仅用于日志标题 enrichment；只读、缩小面已权衡接受。
       - /root/.claude/projects:/root/.claude/projects:ro
       # codex 原地追加写 session_index.jsonl（inode 不变），文件级 bind 不会失效；
@@ -86,6 +89,9 @@ services:
       - /root/share/logs/llm/new-api/green:/app/logs
       - /root/share/ops/logs/new-api:/root/share/ops/logs/new-api
       - /data/ops/logs/new-api:/data/ops/logs/new-api
+      # logs.channel_dirs 路由目录（网关 yaml 配置的 win_local）：每个路由目录
+      # 必须在此有同名 bind，否则会写进 shared_data volume 内部、宿主不可见。
+      - /data/security/ops/logs:/data/security/ops/logs
       # Claude 会话记录只读挂载，仅用于日志标题 enrichment；只读、缩小面已权衡接受。
       - /root/.claude/projects:/root/.claude/projects:ro
       # codex 原地追加写 session_index.jsonl（inode 不变），文件级 bind 不会失效；
