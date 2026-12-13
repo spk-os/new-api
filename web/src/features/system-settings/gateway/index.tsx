@@ -87,8 +87,8 @@ export function GatewayConfigSettings() {
   const [sections, setSections] = useState<Section[]>([])
   const [originalYaml, setOriginalYaml] = useState('')
   const [activeTab, setActiveTab] = useState('llm_gateway')
-  // 默认全屏进入：非全屏下编辑器可用高度太小，全屏是主用形态。
-  const [fullscreen, setFullscreen] = useState(true)
+  // 默认非全屏：全屏只在需要长时间编辑时按需进入。
+  const [fullscreen, setFullscreen] = useState(false)
   const [guideOpen, setGuideOpen] = useState(false)
   const [toggles, setToggles] = useState<ToggleState>({
     routingEnabled: false,
@@ -355,7 +355,7 @@ export function GatewayConfigSettings() {
       className={
         fullscreen
           ? 'bg-background flex min-h-0 flex-1 flex-col rounded-lg border'
-          : 'bg-background h-[1000px] rounded-lg border'
+          : 'bg-background h-[950px] rounded-lg border'
       }
     >
       <Editor
@@ -403,31 +403,24 @@ export function GatewayConfigSettings() {
         <h2 className='text-lg font-semibold'>
           {t('Gateway Routing Configuration')}
         </h2>
+        {hasChanges && (
+          <Badge variant='outline' className='text-warning border-warning/30'>
+            {t('Unsaved changes')}
+          </Badge>
+        )}
+        <Button
+          variant='ghost'
+          size='sm'
+          className='ml-auto'
+          onClick={() => setFullscreen(true)}
+          title={t('Enter fullscreen')}
+        >
+          <Maximize2 className='size-4' />
+          {t('Enter fullscreen')}
+        </Button>
       </div>
 
       <Card>
-        <CardHeader className='flex-row items-center justify-between'>
-          <div className='flex items-center gap-2'>
-            <CardTitle>{t('YAML Configuration')}</CardTitle>
-            {hasChanges && (
-              <Badge
-                variant='outline'
-                className='text-warning border-warning/30'
-              >
-                {t('Unsaved changes')}
-              </Badge>
-            )}
-          </div>
-          <Button
-            variant='ghost'
-            size='sm'
-            onClick={() => setFullscreen(true)}
-            title={t('Enter fullscreen')}
-          >
-            <Maximize2 className='size-4' />
-            {t('Enter fullscreen')}
-          </Button>
-        </CardHeader>
         <CardContent>{tabsBar}</CardContent>
       </Card>
 
@@ -654,7 +647,9 @@ export function GatewayConfigSettings() {
       {fullscreen && (
         <div className='bg-background fixed inset-0 z-50 flex flex-col p-4'>
           <div className='mb-3 flex items-center justify-between'>
-            <h2 className='text-lg font-semibold'>{t('YAML Configuration')}</h2>
+            <h2 className='text-lg font-semibold'>
+              {t('Gateway Routing Configuration')}
+            </h2>
             <div className='flex items-center gap-2'>
               <Button
                 variant='ghost'
