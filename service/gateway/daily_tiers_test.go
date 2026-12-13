@@ -162,13 +162,33 @@ func TestApplyDailyTierScheduling_ReorderByTier(t *testing.T) {
 	require.Len(t, cands, 2)
 	require.Equal(t, "p1", cands[0].ProviderId, "sanity: order puts p1 first")
 
+	// p1 (order 0) and p2 (order 5) are different priority levels —
+	// provider order outranks the daily tier, so the higher-priority p1
+	// stays first whatever the usage gap.
 	out, allBroken := ApplyDailyTierScheduling(cands)
 	require.False(t, allBroken)
 	require.Len(t, out, 2)
-	assert.Equal(t, "p2", out[0].ProviderId, "tier scheduling outranks static order")
+	assert.Equal(t, "p1", out[0].ProviderId, "provider order outranks the daily tier")
+	assert.Equal(t, "p2", out[1].ProviderId)
+	assert.Equal(t, 1, out[0].DailyTier)
+	assert.Equal(t, 0, out[1].DailyTier)
+
+	// Same priority level (both order 0): the lower-tier provider leads.
+	// The in-memory p1 counter survives resetDailyTierState? No — the reset
+	// drops it, so re-seed p1's usage (tier 1) for this phase.
+	resetDailyTierState(t)
+	cfg := GetConfig()
+	cfg.Providers["p2"].Order = 0
+	SetConfig(cfg)
+	RecordChannelDailyUsage(id1, 5000*10000) // p1 tier 1
+	cands = BuildCandidates(&EffectiveProfile{}, "m1", nil)
+	require.Len(t, cands, 2)
+	require.Equal(t, "p1", cands[0].ProviderId, "sanity: stable sort puts equal-order p1 first")
+	out, allBroken = ApplyDailyTierScheduling(cands)
+	require.False(t, allBroken)
+	require.Len(t, out, 2)
+	assert.Equal(t, "p2", out[0].ProviderId, "same order: tier scheduling puts the low-usage provider first")
 	assert.Equal(t, "p1", out[1].ProviderId)
-	assert.Equal(t, 0, out[0].DailyTier)
-	assert.Equal(t, 1, out[1].DailyTier)
 
 	// Stability inside a tier: equal-tier candidates keep their input order
 	// (two candidates of the same tier-1 provider p1).
@@ -398,7 +418,9 @@ func TestGatewayStrategyMiddleware_AffinityBreakOnTierGap(t *testing.T) {
 	require.NotNil(t, rec)
 	assert.Equal(t, "p2", rec.ProviderId, "binding re-created on the healthy provider")
 
-	// Two-tier gap without exhaustion: sticky p1 tier 2 vs p2 tier 0 → break.
+	// Two-tier gap without exhaustion: sticky p1 tier 2 vs p2 tier 0 → break
+	// only between same-priority providers. p1 (order 0) vs p2 (order 5):
+	// the lower-priority p2 is not a tier-break alternative — binding kept.
 	resetDailyTierState(t)
 	setConfigWithExtraTier(t) // 3-tier ladder so p1 can be tier 2 but not broken
 	RecordChannelDailyUsage(id1, 10000*10000)
@@ -409,7 +431,20 @@ func TestGatewayStrategyMiddleware_AffinityBreakOnTierGap(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	rec = GetAffinityBinding("cli1", "task1")
 	require.NotNil(t, rec)
-	assert.Equal(t, "p2", rec.ProviderId, "two-tier gap breaks affinity")
+	assert.Equal(t, "p1", rec.ProviderId, "a lower-priority provider never breaks a sticky session")
+
+	// Same priority level (both order 0), two-tier gap → break.
+	cfg := GetConfig()
+	cfg.Providers["p2"].Order = 0
+	SetConfig(cfg)
+	bind()
+
+	w, reached = dailyTierMiddlewareRequest(t, `{"model":"m1","messages":[]}`, headers)
+	require.True(t, reached)
+	require.Equal(t, http.StatusOK, w.Code)
+	rec = GetAffinityBinding("cli1", "task1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "p2", rec.ProviderId, "two-tier gap between same-order providers breaks affinity")
 }
 
 // setConfigWithExtraTier swaps in a 3-tier ladder (5000W/10000W/15000W) for

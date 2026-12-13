@@ -103,15 +103,16 @@ func TestBuildCandidates_TierEnabledKeepsListedAheadOfUnlisted(t *testing.T) {
 }
 
 // TestBuildCandidates_TierReordersInsideOneListRank 保护两层规则能叠加：
-// 同一列表位次内部仍按 tier 升序重排（列表优先级与 tier 调度不互相吞掉）。
+// 同一列表位次、同一 provider order 内部仍按 tier 升序重排（列表优先级与
+// tier 调度不互相吞掉），但 provider order 不同的候选不被 tier 重排。
 func TestBuildCandidates_TierReordersInsideOneListRank(t *testing.T) {
 	resetDailyTierState(t)
 	setupDailyTierTestDB(t)
 	cfg := orderedChainConfig()
 	cfg.DailyTokenTiers = []float64{5000, 10000}
-	// 第二个 provider 也提供链头模型（同列表位次），provider order 更靠后。
+	// 第二个 provider 也提供链头模型（同列表位次），provider order 相同。
 	cfg.Providers["qoder2"] = &Provider{
-		Name: "qoder2", URL: "u7", Key: "k7", Order: 4, Enabled: true,
+		Name: "qoder2", URL: "u7", Key: "k7", Order: 3, Enabled: true,
 		Models: []*ModelGroup{
 			{Name: "free", Model: "qwen3.8-flash", Order: 1, Enabled: true, Tags: []string{"free"}},
 		},
@@ -126,7 +127,7 @@ func TestBuildCandidates_TierReordersInsideOneListRank(t *testing.T) {
 	out, allBroken := ApplyDailyTierScheduling(BuildCandidates(prof, "auto-free", nil))
 	require.False(t, allBroken)
 	require.Len(t, out, 3)
-	assert.Equal(t, "qoder2", out[0].ProviderId, "同列表位次内 tier 低者靠前")
+	assert.Equal(t, "qoder2", out[0].ProviderId, "同列表位次同 order 内 tier 低者靠前")
 	assert.Equal(t, "qoder", out[1].ProviderId)
 	assert.Equal(t, "deveco", out[2].ProviderId, "下一列表位次仍排在其后")
 }

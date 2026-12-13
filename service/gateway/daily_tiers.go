@@ -272,9 +272,13 @@ func dailyTierState(providerId string) (tierTokens []float64, tier int, enabled 
 // (ascending, stable — candidates inside one tier keep the caller's
 // costFirst/order sequence) inside each ordered-list rank group (see
 // Candidate.GateRank) and drops circuit-broken candidates (tier
-// reached the highest configured tier). Returns the filtered list and
-// allBroken=true when the input was non-empty but every candidate is broken.
-// Sets Candidate.DailyTier for downstream consumers (session balancing).
+// reached the highest configured tier). Provider order outranks the
+// tier: the tier reorder only runs between candidates of the same
+// provider order (one priority level) — a lower-tier provider never
+// overtakes a higher-priority one whatever the usage gap. Returns the
+// filtered list and allBroken=true when the input was non-empty but
+// every candidate is broken. Sets Candidate.DailyTier for downstream
+// consumers (session balancing).
 func ApplyDailyTierScheduling(cands []*Candidate) ([]*Candidate, bool) {
 	if len(cands) == 0 {
 		return cands, false
@@ -307,10 +311,12 @@ func ApplyDailyTierScheduling(cands []*Candidate) ([]*Candidate, bool) {
 		return cands, false
 	}
 
-	// The daily tier outranks provider order inside one model, but it must
-	// never overtake a higher-priority model of an ordered dispatch list:
-	// candidates are grouped by their ordered-list rank (GateRank) and the
-	// tier sort runs inside each group only.
+	// Provider order outranks the tier: a low-usage provider never
+	// overtakes a higher-priority one. The tier sort runs inside each
+	// (GateRank, provider order) group only — it spreads load between
+	// same-priority providers. It must also never overtake a
+	// higher-priority model of an ordered dispatch list, hence the
+	// GateRank grouping first.
 	sorted := make([]*Candidate, len(cands))
 	copy(sorted, cands)
 	sort.SliceStable(sorted, func(i, j int) bool {
@@ -322,6 +328,12 @@ func ApplyDailyTierScheduling(cands []*Candidate) ([]*Candidate, bool) {
 		}
 		if gi != gj {
 			return gi < gj
+		}
+		oi := effectiveProviderOrder(sorted[i].ProviderId, nil)
+		oj := effectiveProviderOrder(sorted[j].ProviderId, nil)
+		if oi != oj {
+			// Different priority levels: provider order wins, tier ignored.
+			return oi < oj
 		}
 		return states[sorted[i].ProviderId].tier < states[sorted[j].ProviderId].tier
 	})
@@ -355,8 +367,11 @@ func shouldBreakAffinityByTier(stickyBroken bool, stickyTier, bestTier int) bool
 }
 
 // shouldBreakAffinityByDailyTier evaluates the break rule for a sticky-bound
-// candidate. bestReachableDailyTier runs on the full (cooldown-excluded)
-// candidate list; when no non-broken alternative exists the binding is kept —
+// candidate. Alternatives are the candidates of the SAME provider order (one
+// priority level) as the sticky provider: a lower-priority provider never
+// breaks a sticky session whatever its tier — provider order outranks the
+// daily tier, so the session would land back on the same provider anyway.
+// When no same-priority non-broken alternative exists the binding is kept —
 // the sticky provider itself is not exhausted and a broken binding would not
 // change the outcome (the request would 403 either way only when EVERY
 // provider including the sticky one is exhausted, which the first branch
@@ -377,8 +392,15 @@ func shouldBreakAffinityByDailyTier(cand *Candidate, prof *EffectiveProfile, req
 	if stickyTier >= len(tt) {
 		return true
 	}
+	stickyOrder := effectiveProviderOrder(cand.ProviderId, prof)
 	best := -1
 	for _, alt := range BuildCandidates(prof, requestModel, opts) {
+		if alt == nil || alt.ProviderId == cand.ProviderId {
+			continue
+		}
+		if effectiveProviderOrder(alt.ProviderId, prof) != stickyOrder {
+			continue // different priority level — never a tier-break alternative
+		}
 		att, altTier, altEnabled := dailyTierState(alt.ProviderId)
 		if !altEnabled {
 			best = 0 // an unconfigured provider is permanently tier 0
