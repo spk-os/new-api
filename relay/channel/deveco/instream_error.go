@@ -10,7 +10,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -103,11 +102,11 @@ loop:
 	}
 	if errDetail != "" {
 		_ = resp.Body.Close()
-		if strings.Contains(errDetail, "invalid accessToken") {
-			// accessToken 过期是 cron（deveco-refresh-*.sh，每 12h）应自动
-			// 换新的运维态；飞书告警 1h 去重，人工据此确认 cron 是否失效
-			service.AlarmDevEcoTokenExpiry(c, "流内 4016 invalid accessToken（HTTP 200 流内错误，accessToken 过期；确认 deveco-refresh cron 是否正常）")
-		}
+		// 4016 不在此告警：accessToken 过期由外部看门狗（deveco-watchdog，15 分钟
+		// 一轮扫 DB 重试历史里的 4016/partial4016）自动换 key 恢复，cron（每 12h）
+		// 兜底。网关侧首见即告警只会产生噪声——2026-12-12 ch23 4016 首见告警后
+		// 55 分钟 cron 自动恢复，期间用户无需做任何事。告警收敛到看门狗的
+		// 「自动恢复失败」口径（含需要登录哪个账号）。
 		// 「过载签名 + 请求体超限」两个条件同时成立才终态拒绝：只按体积硬拦会
 		// 误杀 4385 条 >30 万字节但成功的正常请求（判据依据见 constant.go）。
 		// 413 + skipRetry 让重试决策直接 stop，且 perf_metrics 把 413 归为

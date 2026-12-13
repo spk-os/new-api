@@ -56,11 +56,13 @@ if [[ -z "$INPUT" ]]; then
   exit 64
 fi
 SNAP=$(printf '%s' "$INPUT" | grep -oE '[0-9]{4}' | head -1 || true)
+# ACCOUNT：登录指引里写给用户看的账号标识（2026-12-12 用户要求：告警必须
+# 说清「登录哪个账号」，渠道名 DECode_xxxx 对用户无意义）
 case "$SNAP" in
-  6506) CHANNEL_ID=25; USER_ID="450086000000005386"; CHANLOG="$LOG_DIR/deveco-refresh.log";;
-  9226) CHANNEL_ID=26; USER_ID="20086000973714746";  CHANLOG="$LOG_DIR/deveco-refresh-9226.log";;
-  7306) CHANNEL_ID=23; USER_ID="260086000075131897"; CHANLOG="$LOG_DIR/deveco-refresh-7306.log";;
-  3633) CHANNEL_ID=24; USER_ID="10086000939986213";  CHANLOG="$LOG_DIR/deveco-refresh-3633.log";;
+  6506) CHANNEL_ID=25; USER_ID="450086000000005386"; ACCOUNT="大****（6506）";     CHANLOG="$LOG_DIR/deveco-refresh.log";;
+  9226) CHANNEL_ID=26; USER_ID="20086000973714746";  ACCOUNT="hid843****（9226）"; CHANLOG="$LOG_DIR/deveco-refresh-9226.log";;
+  7306) CHANNEL_ID=23; USER_ID="260086000075131897"; ACCOUNT="wei2****（7306）";    CHANLOG="$LOG_DIR/deveco-refresh-7306.log";;
+  3633) CHANNEL_ID=24; USER_ID="10086000939986213";  ACCOUNT="真知棒****（3633）";  CHANLOG="$LOG_DIR/deveco-refresh-3633.log";;
   *) echo "[deveco-autorefresh] 无法识别渠道 '$INPUT'（支持 6506/7306/9226/3633）" >&2; exit 64;;
 esac
 PROVIDER="DECode_$SNAP"
@@ -125,13 +127,24 @@ NOW_STAMP() { date '+%F %T'; }
 finish() {
   local code="$1" msg="$2"
   printf '[deveco-autorefresh] %s 渠道 %s (id=%s): %s\n' "$(NOW_STAMP)" "$PROVIDER" "$CHANNEL_ID" "$msg" >> "$AUTOLOG"
-  printf '[deveco-autorefresh] %s 渠道 %s (id=%s) 自动刷新%s：%s\n' "$(NOW_STAMP)" "$PROVIDER" "$CHANNEL_ID" \
-    "$([[ $code == 0 ]] && echo 成功 || echo 失败)" "$msg" >> "$CHANLOG"
+  # cron 包装脚本已把 stderr 重定向进同一份渠道日志，再写一次会出现重复行
+  if [[ "${DEVECO_NO_CHANLOG:-0}" != 1 ]]; then
+    printf '[deveco-autorefresh] %s 渠道 %s (id=%s) 自动刷新%s：%s\n' "$(NOW_STAMP)" "$PROVIDER" "$CHANNEL_ID" \
+      "$([[ $code == 0 ]] && echo 成功 || echo 失败)" "$msg" >> "$CHANLOG"
+  fi
   printf '[deveco-autorefresh] %s 渠道 %s (id=%s) 自动刷新%s：%s\n' "$(NOW_STAMP)" "$PROVIDER" "$CHANNEL_ID" \
     "$([[ $code == 0 ]] && echo 成功 || echo 失败)" "$msg" >&2
   # 失败类（非网络/非并发）写退避，避免看门狗 15 分钟一轮反复打 Windows 端
   if [[ $code != 0 && $code != 4 && $code != 75 ]]; then
     date +%s > "$LOCK_DIR/$SNAP.backoff"
+  fi
+  if [[ $code == 0 ]]; then
+    date +%s > "$LOCK_DIR/$SNAP.ok"
+    # 本次换发 key 的指纹（只存 md5，不存凭据）。看门狗每轮拿 DB 里的 key md5 与它
+    # 比对：不一致 = key 被外部写入者回滚（2026-12-12 事故真因是 Windows 浏览器
+    # 管理页整份保存旧 yaml 快照，正向同步把旧 key 刷回 channels.key），立即重刷，
+    # 不受 .ok 冷却限制——冷却只用于压制「旧证据行」，不能压制「key 真的变了」。
+    printf '%s %s\n' "$(md5 "${AT:-}")" "$(date +%s)" > "$LOCK_DIR/$SNAP.keymd5"
   fi
   rm -f "$REQ_DIR/$CHANNEL_ID"
   exit "$code"
@@ -163,10 +176,10 @@ done
 [[ -z "$RAW" ]] && finish 4 "Windows 端刷新脚本无输出（检查 $WIN_SCRIPT、ssh winbox）"
 AT=$(printf '%s\n' "$RAW" | tr -d '\r' | grep -aE '^DgEAA[A-Za-z0-9+/=]+' | head -1 || true)
 if [[ -z "$AT" || ${#AT} -lt 100 ]]; then
-  if   printf '%s' "$RAW" | grep -aq 'ACCOUNT_MISMATCH'; then finish 2 "隔离目录 $WIN_DIR 已是其他账号的登录态（ACCOUNT_MISMATCH），需 Windows 端重新登录 $PROVIDER 账号并快照到该目录";
-  elif printf '%s' "$RAW" | grep -aq 'CHECK_FALSE';      then finish 2 "隔离目录 $WIN_DIR 的 jwtToken 已失效（CHECK_FALSE），需 Windows 端重新登录 $PROVIDER 账号";
-  elif printf '%s' "$RAW" | grep -aqE 'ENOENT|no such file'; then finish 3 "隔离目录 $WIN_DIR 缺少凭证文件（token.enc/token.dek/keys），尚未在该目录登录过";
-  elif printf '%s' "$RAW" | grep -aq 'Assertion failed'; then finish 2 "Node 客户端断言失败（多半 jwtToken 已失效），需 Windows 端重新登录 $PROVIDER 账号";
+  if   printf '%s' "$RAW" | grep -aq 'ACCOUNT_MISMATCH'; then finish 2 "隔离目录 $WIN_DIR 已是其他账号的登录态（ACCOUNT_MISMATCH），需在 Windows 端退出当前华为账号、重新登录 $ACCOUNT 并快照到该目录";
+  elif printf '%s' "$RAW" | grep -aq 'CHECK_FALSE';      then finish 2 "隔离目录 $WIN_DIR 的登录态已失效（CHECK_FALSE）。需人工：Windows 端打开 DevEco 客户端 → 浏览器退出其它华为账号 → 登录 $ACCOUNT → 告知我已登录，我会自动恢复渠道";
+  elif printf '%s' "$RAW" | grep -aqE 'ENOENT|no such file'; then finish 3 "隔离目录 $WIN_DIR 缺少凭证文件（token.enc/token.dek/keys），尚未在该目录登录过，需在 Windows 端登录 $ACCOUNT";
+  elif printf '%s' "$RAW" | grep -aq 'Assertion failed'; then finish 2 "Node 客户端断言失败（多半 jwtToken 已失效），需在 Windows 端重新登录 $ACCOUNT";
   else finish 2 "未识别的刷新输出：$(printf '%s' "$RAW" | tr '\r\n' '  ' | cut -c1-160)"; fi
 fi
 note "accessToken 换出成功（len=${#AT}, md5=$(md5 "$AT")）"
@@ -181,7 +194,7 @@ RESP=$(curl -sS --max-time "$UPSTREAM_MAX_TIME" -w '\n__HTTP__%{http_code}' -X P
 HTTP=$(printf '%s' "$RESP" | sed -n 's/.*__HTTP__\([0-9]*\)$/\1/p')
 BODY_OUT=$(printf '%s' "$RESP" | sed 's/__HTTP__[0-9]*$//')
 if printf '%s' "$BODY_OUT" | grep -aq '"errorCode":4016\|invalid accessToken'; then
-  finish 2 "新 accessToken 上游仍返回 4016（华为侧吊销或账号异常），需人工在 Windows 端重新登录 $PROVIDER 账号"
+  finish 2 "新 accessToken 上游仍返回 4016（华为侧吊销或账号异常），需在 Windows 端重新登录 $ACCOUNT"
 elif printf '%s' "$BODY_OUT" | grep -aqE 'ModelServiceRateLimit|server is busy|"errorCode":403'; then
   # token 本身有效（已过鉴权），账号级限流属上游状态，不覆盖渠道 key
   finish 4 "新 accessToken 上游 403 限流（账号级），token 有效但当前不可用，稍后重试"
@@ -191,6 +204,18 @@ elif [[ "$HTTP" != 200 || "$BODY_OUT" != *'"choices"'* ]]; then
   finish 6 "上游验证未通过 HTTP $HTTP：$(printf '%s' "$BODY_OUT" | head -c 160)"
 fi
 note "上游非流式验证通过（HTTP 200）"
+
+# ---- 2.5) 全局写锁（跨渠道串行「读 yaml → 改本渠道 key → PUT yaml」）----
+# 2026-12-12 事故根因：各渠道只持自己的 <snap>.lock，看门狗一轮里并发/连续刷新
+# 多个渠道时，每个进程各自 GET 一份旧 yaml、只改自己那行再整份 PUT 回去——后写者
+# 的旧快照会把先写者刚换的新 key 覆盖回旧值（STEP 同步钩子再把 yaml 反刷回
+# channels.key），于是刚"验证通过"的 key 几分钟内集体变成 4016。表现为刷新日志
+# 全成功、DB 里 key 却对不上上游。修法：整个 GET→PUT→回读包在全局锁里，
+# 并在锁内重新 GET 一次 yaml，确保写入基线是最新的。
+exec 8>"$LOCK_DIR/_global.lock"
+if ! flock -w 300 8; then
+  finish 1 "等待全局写锁超时（300s）：其它渠道刷新长时间占用 yaml 写入，本轮放弃以免覆盖"
+fi
 
 # ---- 3) 写渠道 key（写前确认渠道没被手动禁用/自动禁用）----
 STATUS=$(docker exec spk-pg-prod psql -U spk -d new-api -t -A -c \
@@ -203,6 +228,8 @@ HTTPP=$(curl -sS -o "$TMP/put.json" -w '%{http_code}' -X PUT "$API" \
 [[ "$HTTPP" != 200 ]] && finish 1 "PUT /api/channel/ 返回 HTTP $HTTPP：$(head -c 200 "$TMP/put.json")"
 
 # ---- 4) 回写网关 yaml（否则下次配置保存会用旧 key 覆盖渠道）----
+# 必须在全局锁内重新 GET：先前读到的 cfg.json 可能已被别的渠道刷新改过，
+# 用旧快照整份 PUT 会覆盖掉别人的新 key（2026-12-12 事故）。
 curl -sS "$CFG_API" -H "$ADMIN" -o "$TMP/cfg.json" || finish 1 "GET /api/admin/gateway/config 失败"
 NEW_YAML=$(TMP_CFG="$TMP/cfg.json" PROVIDER="$PROVIDER" NEWKEY="$AT" python3 -I - <<'PY' || true
 import json, os
