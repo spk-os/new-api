@@ -24,14 +24,27 @@
 #
 # 退避：恢复失败的渠道 30 分钟内不重试（网络类 exit 4 是 10 分钟），状态文件
 #   ha/logs/wb-watchdog.<id>.backoff。探测本身每轮都做（便宜且无副作用）。
-# 告警：spk-os-alarm 飞书 webhook（与 deveco-watchdog 同一地址）。同类告警 60 分钟
+# 告警：先入统一告警中心（ALARM_CENTER_URL），失败才飞书直推兜底（webhook 三级
+#   解析：env FEISHU_WEBHOOK_URL → 环境文件 → 空=禁用直推）。同类告警 60 分钟
 #   静默，状态存 ha/logs/wb-watchdog.<kind>.state。
 # 安装：root crontab "3,18,33,48 * * * *"（flock 防并发），日志 ha/logs/wb-watchdog.log
-# 测试：bash wb-watchdog.sh --test  （发测试消息验证 webhook）
+# 测试：bash wb-watchdog.sh --test  （只读探测告警中心 /api/alarms/stats，并按
+#       webhook 配置发测试消息；不向中心 POST 测试事件）
 #       bash wb-watchdog.sh --dry-run （只打印本轮判定，不恢复、不告警）
 set -uo pipefail
 
-WEBHOOK="https://open.feishu.cn/open-apis/bot/v2/hook/de3f09c4-e7da-472d-b668-151ba44aa8ee"
+# 告警出口：先入统一告警中心，失败才飞书直推兜底。
+# 飞书 webhook 三级解析：env FEISHU_WEBHOOK_URL → 环境文件 → 空（直推兜底禁用）。
+ALARM_CENTER_URL="${ALARM_CENTER_URL-http://127.0.0.1:8090}"
+ALARM_CENTER_URL="${ALARM_CENTER_URL%/}"
+FEISHU_WEBHOOK_ENV_FILE="${FEISHU_WEBHOOK_ENV_FILE:-/etc/spk/feishu-webhook.env}"
+WEBHOOK="${FEISHU_WEBHOOK_URL:-}"
+if [[ -z "$WEBHOOK" && -r "$FEISHU_WEBHOOK_ENV_FILE" ]]; then
+  WEBHOOK=$(grep -aE '^[[:space:]]*(export[[:space:]]+)?FEISHU_WEBHOOK_URL=' "$FEISHU_WEBHOOK_ENV_FILE" 2>/dev/null \
+    | tail -1 | tr -d '\r' \
+    | sed -e 's/^[[:space:]]*export[[:space:]]*//' -e 's/^FEISHU_WEBHOOK_URL=//' \
+          -e 's/^["'\'']//' -e 's/["'\'']$//')
+fi
 ROOT="/work/spk-os/soft/basic/new-api"
 BIN_DIR="$ROOT/ha/bin"
 LOG_DIR="$ROOT/ha/logs"
@@ -47,15 +60,27 @@ DRY=0
 [[ "${1:-}" == "--dry-run" ]] && DRY=1
 
 if [[ "${1:-}" == "--test" ]]; then
-  R=$(curl -sS -m 10 -X POST "$WEBHOOK" -H "Content-Type: application/json" \
-    -d '{"msg_type":"text","content":{"text":"[wb-watchdog] 测试消息\nwb 看门狗 webhook 链路验证，请忽略"}}')
-  echo "[wb-watchdog] test send: $R"
+  # 只读探测告警中心（不打测试事件，避免留下 firing 告警）
+  code=$(curl -sS -m 2 -o /dev/null -w '%{http_code}' \
+    "$ALARM_CENTER_URL/api/alarms/stats" 2>/dev/null) || true
+  # curl 连接失败时 -w 仍输出 000，归一化为 0（与告警中心不可达口径一致）
+  [[ -z "$code" || "$code" == "000" ]] && code=0
+  echo "[wb-watchdog] alarm-center: http=$code"
+  if [[ -n "$WEBHOOK" ]]; then
+    R=$(curl -sS -m 10 -X POST "$WEBHOOK" -H "Content-Type: application/json" \
+      -d '{"msg_type":"text","content":{"text":"[wb-watchdog] 测试消息\nwb 看门狗 webhook 链路验证，请忽略"}}')
+    echo "[wb-watchdog] test send: $R"
+  else
+    echo "[wb-watchdog] feishu webhook 未配置"
+  fi
   exit 0
 fi
 
 log() { printf '[wb-watchdog] %s %s\n' "$(date '+%F %T')" "$*" >> "$WBLOG"; }
+# kind → 告警中心事件 type 与指纹后缀（与冻结契约一致）
+alert_type() { case "$1" in cred) echo workbuddy_credential_unavailable;; upstream) echo workbuddy_upstream_rejected;; win) echo workbuddy_windows_unreachable;; recover) echo workbuddy_recover_failed;; unknown) echo workbuddy_channel_unmapped;; esac; }
 alert() {
-  local kind="$1" title="$2" detail="$3"
+  local kind="$1" cid="$2" title="$3" detail="$4"
   if [[ $DRY == 1 ]]; then
     echo "[wb-watchdog] DRY-ALERT($kind): $title | $detail" | tr -d '\000' | tr '\n\r' '  ' | cut -c1-300
     return
@@ -69,10 +94,33 @@ alert() {
   fi
   # JSON 安全化：压平换行、去双引号反斜杠、剔 NUL/CRLF（deveco-watchdog 的 400 教训）
   detail=$(printf '%s' "$detail" | tr -d '\000' | tr '\n\r' '  ' | tr -d '"\\' | head -c 400)
+  # title 同样安全化后拼进 ingest body（限 200）
+  local stitle atype
+  stitle=$(printf '%s' "$title" | tr -d '\000' | tr '\n\r' '  ' | tr -d '"\\' | head -c 200)
+  atype=$(alert_type "$kind")
+  local body
+  body="{\"source\":\"new-api\",\"type\":\"$atype\",\"severity\":\"warning\",\"status\":\"firing\",\"title\":\"$stitle\",\"message\":\"$detail\",\"labels\":{\"service_id\":\"new-api\",\"channel_id\":\"$cid\"},\"fingerprint\":\"new-api:$atype:ch$cid\",\"request_analysis\":false}"
   local http
+  # 1) 先入统一告警中心（2 秒超时，2xx 即止）
+  if [[ -n "$ALARM_CENTER_URL" ]]; then
+    http=$(curl -sS -m 2 -o /dev/null -w '%{http_code}' -X POST "$ALARM_CENTER_URL/api/alarms/events" \
+      -H "Content-Type: application/json" -d "$body" 2>/dev/null) || true
+    [[ -z "$http" ]] && http=0
+    if [[ "$http" == 20* ]]; then
+      echo "$NOW" > "$state"
+      log "ALERT($kind) via alarm-center: $title"
+      return
+    fi
+    log "ALERT($kind) ingest 失败 http=$http，回落飞书直推"
+  fi
+  # 2) ingest 失败 → 飞书直推兜底
+  if [[ -z "$WEBHOOK" ]]; then
+    log "ALERT($kind) feishu webhook 未配置，直推兜底禁用: $title"
+    return
+  fi
   http=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "$WEBHOOK" \
     -H "Content-Type: application/json" \
-    -d "{\"msg_type\":\"text\",\"content\":{\"text\":\"$title\n$detail\"}}" 2>/dev/null || echo 0)
+    -d "{\"msg_type\":\"text\",\"content\":{\"text\":\"$stitle\n$detail\"}}" 2>/dev/null || echo 0)
   if [[ "$http" == 20* ]]; then
     echo "$NOW" > "$state"
     log "ALERT($kind): $title"
@@ -99,7 +147,7 @@ ID_LIST=$(printf '%s,' $ENABLED_IDS | sed 's/,$//')
 # 1) 主动探测 refreshToken（全程不回显 token，只输出 HTTP/错误码）
 for cid in $ENABLED_IDS; do
   name=$(wb_name "$cid")
-  [[ -z "$name" ]] && { alert unknown "⚠ wb 渠道不在看门狗映射内: id=$cid" "请更新 wb-watchdog.sh 的 wb_name 映射"; continue; }
+  [[ -z "$name" ]] && { alert unknown "$cid" "⚠ wb 渠道不在看门狗映射内: id=$cid" "请更新 wb-watchdog.sh 的 wb_name 映射"; continue; }
   RT=$(docker exec spk-pg-prod psql -U spk -d new-api -t -A -c \
     "SELECT key FROM channels WHERE id=$cid;" 2>/dev/null \
     | python3 -c "import json,sys; print(json.loads(sys.stdin.read()).get('refreshToken',''))" 2>/dev/null || true)
@@ -154,16 +202,16 @@ for cid in "${!NEED[@]}"; do
        date +%s > "$LOG_DIR/wb-watchdog.$cid.backoff"
        echo "$BACKOFF_NET_SEC" > "$LOG_DIR/wb-watchdog.$cid.backoff.sec"
        log "ch$cid $name: 网络类失败，${BACKOFF_NET_SEC}s 后重试";;
-    2) alert cred "⚠ wb 渠道凭据不可用需人工: $name (id=$cid)" \
+    2) alert cred "$cid" "⚠ wb 渠道凭据不可用需人工: $name (id=$cid)" \
          "buddy-switch 与 WorkBuddy 客户端两级都取不到可用凭据。需人工在 Windows 端登录/切换该账号后执行: bash $BIN_DIR/wb-refresh.sh $cid。$lastline"
        date +%s > "$LOG_DIR/wb-watchdog.$cid.backoff";;
-    6) alert upstream "⚠ wb 渠道上游拒绝（账号异常/风控）: $name (id=$cid)" \
+    6) alert upstream "$cid" "⚠ wb 渠道上游拒绝（账号异常/风控）: $name (id=$cid)" \
          "新凭据聊天端点验证未通过（401/403，403 11140=账号被风控封禁，轮换无法恢复，需人工申诉/换账号）。$lastline"
        date +%s > "$LOG_DIR/wb-watchdog.$cid.backoff";;
-    3) alert win "⚠ Windows 侧不可达，wb 渠道无法自动恢复: $name (id=$cid)" \
+    3) alert win "$cid" "⚠ Windows 侧不可达，wb 渠道无法自动恢复: $name (id=$cid)" \
          "ssh winbox 失败。需人工检查 Windows 机器状态。$lastline"
        date +%s > "$LOG_DIR/wb-watchdog.$cid.backoff";;
-    *) alert recover "⚠ wb 渠道自动恢复失败: $name (id=$cid, rc=$rc)" "$lastline"
+    *) alert recover "$cid" "⚠ wb 渠道自动恢复失败: $name (id=$cid, rc=$rc)" "$lastline"
        date +%s > "$LOG_DIR/wb-watchdog.$cid.backoff";;
   esac
 done
