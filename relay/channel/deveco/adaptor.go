@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -22,7 +23,7 @@ import (
 //
 // 上游 OpenAI Chat Completions 兼容（vLLM 后端），差异点：
 //   - 非流式请求 URL 为 /no-stream/chat/completions
-//   - 须注入 lang / Chat-Id / X-DevEco-Improvement-Enabled 头
+//   - 须注入 lang / Chat-Id / Session-Id / X-DevEco-Improvement-Enabled 头
 //   - Authorization 用华为账号 OAuth access token（约 30 分钟过期），渠道
 //     key 存长效 jwtToken，token.go 负责换取与缓存
 //   - 推理模型 body 须带 "thinking":{"type":"enabled"}，经渠道
@@ -76,7 +77,20 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 	}
 	header.Set("Authorization", "Bearer "+access)
 	header.Set("lang", "en")
-	header.Set("Chat-Id", newChatID())
+	chatID := newChatID()
+	header.Set("Chat-Id", chatID)
+	// Session-Id 是上游 2026-12-14 启用的准入头：缺它一律 0.2s 内返回 403
+	// ModelServiceRateLimit「The server is busy. Please retry later or set up
+	// a custom model.」，与账号配额无关（queryUsageQuota 实测剩余 4.8 亿）。
+	// 同机同账号同模型逐头对照：只补 Session-Id 即 200，补 User-Agent /
+	// x-deveco-client / x-deveco-session / x-deveco-project 均仍 403。
+	// 取值优先用客户端自己的会话号（与 CLI 语义一致，同一会话在上游保持
+	// 稳定），客户端没带才退化为本次请求的随机 id——绝不能留空。
+	sessionID := model.SessionIdFromGin(c)
+	if sessionID == "" {
+		sessionID = chatID
+	}
+	header.Set("Session-Id", sessionID)
 	header.Set("X-DevEco-Improvement-Enabled", "false")
 	// 上游流式端点拒绝 Accept: application/json（406 Not Acceptable），而
 	// SetupApiRequestHeader 会原样透传客户端 Accept（api_request.go），故按
