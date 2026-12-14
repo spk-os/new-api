@@ -55,6 +55,21 @@ const (
 	devecoRequestBodyBytesKey = "_deveco_request_body_bytes"
 )
 
+// devecoSessionIDMaxBytes 出站 Session-Id 的长度上限，取 deveco-code CLI 自己
+// 生成的会话号长度：packages/opencode/src/id/id.ts 里 LENGTH = 26，create()
+// 返回 prefix + "_" + 12 位 hex 时间 + randomBase62(LENGTH-12)，即
+// "ses_"(4) + 12 + 14 = 30 字符（实测客户端 id ses_d8c5121feffeTzmiVuveU7w6So）。
+// CLI 会话号全是 ASCII，字符数与字节数相同，故按字节截断即可同时满足
+// 「与 CLI 同长」和「不超上游字节限制」，并回退到 rune 边界避免切断多字节字符。
+//
+// 上游对超长值直接 400 BadRequest，param.originalMessage 为
+// "SSE request header Session-Id is too long"（判例请求
+// 202612141147417657923338268d9d6Zf9fFEeq：客户端会话号是 36 字符 UUID
+// 60790676-6392-4666-bbba-fef093b3e43a，被原样透传）。网关侧
+// model.SessionIdFromGin 只截到 64 字节（对齐 logs.session_id varchar(64)），
+// 比上游允许的宽度大，故必须在 adaptor 里再截一次。
+const devecoSessionIDMaxBytes = 30
+
 // ErrorCodeRequestBodyTooLarge 标记"deveco 请求体过大"这一终态拒绝。controller
 // 据此跳过渠道失败记账与模型链 failover：请求本身的问题换渠道/换模型都无解。
 const ErrorCodeRequestBodyTooLarge types.ErrorCode = "deveco_request_body_too_large"

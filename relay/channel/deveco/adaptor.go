@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -89,6 +90,18 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 	sessionID := model.SessionIdFromGin(c)
 	if sessionID == "" {
 		sessionID = chatID
+	}
+	// 上游还会拒超长值：400 BadRequest「SSE request header Session-Id is too
+	// long」。SessionIdFromGin 只按 logs 列宽截到 64 字节，护不住上游，故按
+	// CLI 会话号长度再截一次；回落的 32 位 hex chatID 也比 CLI 会话号长，走同一
+	// 条截断。截断点回退到 rune 边界，避免把多字节字符切成半个（入参已是合法
+	// UTF-8）。
+	if len(sessionID) > devecoSessionIDMaxBytes {
+		cut := devecoSessionIDMaxBytes
+		for cut > 0 && !utf8.RuneStart(sessionID[cut]) {
+			cut--
+		}
+		sessionID = sessionID[:cut]
 	}
 	header.Set("Session-Id", sessionID)
 	header.Set("X-DevEco-Improvement-Enabled", "false")

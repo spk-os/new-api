@@ -8,14 +8,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -248,4 +249,97 @@ func TestDevecoStreamAcceptOverride(t *testing.T) {
 
 	assert.Equal(t, "/chat/completions", gotPath.Load())
 	assert.Equal(t, "text/event-stream", gotAccept.Load())
+}
+
+// TestDevecoSessionIDHeader 锁定 Session-Id 的两条不变量：①绝不留空（缺头时
+// 上游 0.2s 内回 403 ModelServiceRateLimit「The server is busy.」）；②不得超过
+// CLI 会话号长度 30（超长时上游回 400「SSE request header Session-Id is too
+// long」，判例请求 202612141147417657923338268d9d6Zf9fFEeq 的 36 字符 UUID）。
+// 取值优先客户端会话号，没带才回落随机 chatID，两条路径都必须过截断。
+func TestDevecoSessionIDHeader(t *testing.T) {
+	var gotSessionID, gotChatID atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSessionID.Store(r.Header.Get("Session-Id"))
+		gotChatID.Store(r.Header.Get("Chat-Id"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	service.InitHttpClient()
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name   string
+		header string
+		want   string // 空表示按长度/回落规则断言，不比字面值
+	}{
+		{
+			name:   "36 字符 UUID 截到 30",
+			header: "60790676-6392-4666-bbba-fef093b3e43a",
+			want:   "60790676-6392-4666-bbba-fef093",
+		},
+		{
+			name:   "CLI 会话号原样保留",
+			header: "ses_d8c5121feffeTzmiVuveU7w6So",
+			want:   "ses_d8c5121feffeTzmiVuveU7w6So",
+		},
+		{
+			name:   "超过 logs 列宽 64 字节仍截到 30",
+			header: strings.Repeat("x", 80),
+			want:   strings.Repeat("x", 30),
+		},
+		{
+			name:   "多字节字符按字节截断且不切断 rune",
+			header: strings.Repeat("中", 20),
+			want:   strings.Repeat("中", 10),
+		},
+		{
+			name:   "截断点落在 rune 中间时回退到边界",
+			header: strings.Repeat("a", 29) + "中",
+			want:   strings.Repeat("a", 29),
+		},
+		{
+			name:   "客户端没带会话号时回落随机 chatID",
+			header: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			body := `{"model":"GLM-5.3","messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":16}`
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			if tc.header != "" {
+				c.Request.Header.Set("X-Claude-Code-Session-Id", tc.header)
+			}
+
+			adaptor := &Adaptor{}
+			info := &relaycommon.RelayInfo{
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelBaseUrl: server.URL,
+					ApiKey:         "plain-access-token",
+				},
+				RelayMode: relayconstant.RelayModeChatCompletions,
+			}
+
+			resp, err := adaptor.DoRequest(c, info, strings.NewReader(body))
+			require.NoError(t, err)
+			httpResp, ok := resp.(*http.Response)
+			require.True(t, ok)
+			require.Equal(t, http.StatusOK, httpResp.StatusCode)
+
+			sessionID, _ := gotSessionID.Load().(string)
+			chatID, _ := gotChatID.Load().(string)
+			require.NotEmpty(t, sessionID)
+			assert.LessOrEqual(t, len(sessionID), devecoSessionIDMaxBytes)
+			assert.True(t, utf8.ValidString(sessionID))
+			if tc.want != "" {
+				assert.Equal(t, tc.want, sessionID)
+				return
+			}
+			// 回落路径：与本次 Chat-Id 同源，且同样被截到上限
+			assert.Len(t, chatID, 32)
+			assert.Equal(t, chatID[:devecoSessionIDMaxBytes], sessionID)
+		})
+	}
 }
