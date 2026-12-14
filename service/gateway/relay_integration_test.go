@@ -43,11 +43,11 @@ func TestShouldRetryWithGatewayConfig(t *testing.T) {
 	}
 
 	tests := []struct {
-		name              string
-		plan              *GatewayPlan
-		code              int
-		wantRetryable     bool
-		wantDecided       bool
+		name          string
+		plan          *GatewayPlan
+		code          int
+		wantRetryable bool
+		wantDecided   bool
 	}{
 		{"retryable 500", plan, 500, true, true},
 		{"retryable 504", plan, 504, true, true},
@@ -163,7 +163,7 @@ func TestRecordProviderFailureForChannel(t *testing.T) {
 
 	c := &gin.Context{}
 	// No plan → no-op, no panic.
-	RecordProviderFailureForChannel(c, 999)
+	RecordProviderFailureForChannel(c, 999, 429)
 
 	// Plan with candidate channelId=42, providerId="test-provider-1".
 	plan := &GatewayPlan{
@@ -172,7 +172,7 @@ func TestRecordProviderFailureForChannel(t *testing.T) {
 			Provider: &ProviderSwitch{
 				FailureThreshold: 1,
 				FailureWindow:    600,
-				CooldownPeriod:    300,
+				CooldownPeriod:   300,
 			},
 		},
 		Candidates: []*Candidate{
@@ -183,19 +183,19 @@ func TestRecordProviderFailureForChannel(t *testing.T) {
 	common.SetContextKey(c, constant.ContextKeyGatewayPlan, plan)
 
 	// Channel 42 → provider "test-provider-1" failure.
-	RecordProviderFailureForChannel(c, 42)
+	RecordProviderFailureForChannel(c, 42, 429)
 	h := GetProviderHealth("test-provider-1")
 	require.NotNil(t, h)
 	assert.Equal(t, 1, h.FailureCount)
 
 	// Channel 43 → provider "test-provider-2" failure.
-	RecordProviderFailureForChannel(c, 43)
+	RecordProviderFailureForChannel(c, 43, 429)
 	h2 := GetProviderHealth("test-provider-2")
 	require.NotNil(t, h2)
 	assert.Equal(t, 1, h2.FailureCount)
 
 	// Unknown channel → no-op.
-	RecordProviderFailureForChannel(c, 999)
+	RecordProviderFailureForChannel(c, 999, 429)
 	assert.Nil(t, GetProviderHealth("nonexistent"))
 
 	// Cleanup.

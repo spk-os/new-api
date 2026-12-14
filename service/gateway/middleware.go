@@ -151,7 +151,13 @@ func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupN
 	var plan *GatewayPlan
 	if common.GatewayAffinityEnabled && prof.Affinity != nil && prof.Affinity.Enabled && stickyEnabled(opts, c) && clientId != "" && taskId != "" {
 		if rec := GetAffinityBinding(clientId, taskId); rec != nil && !rec.Broken {
-			if cand := candidateFromBinding(cfg, rec, prof); cand != nil {
+			// A session-avoided binding is broken before the daily-tier check:
+			// the session's recent probe success proved this provider+model
+			// healthy while the session kept failing, so that takes precedence
+			// and the request falls through to the normal rebuild.
+			if IsSessionAvoided(contextSessionId(c), rec.ProviderId, rec.ActualModel) {
+				BreakAffinityBinding(clientId, taskId)
+			} else if cand := candidateFromBinding(cfg, rec, prof); cand != nil {
 				// Daily tier drift check: a circuit-broken sticky provider
 				// must always be dropped, and a healthy one is dropped when
 				// it trails the best reachable tier by more than one
@@ -233,7 +239,7 @@ func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupN
 	// us (429 means "retry later"), the exact moment the plan's configured
 	// maxRetries/backoffIntervals/switchDelay are needed most. A cooling
 	// provider still serves — through the plan's retry budget, not around it.
-	picked, fallback := pickPlanCandidate(plan.Candidates)
+	picked, fallback := pickPlanCandidate(plan.Candidates, contextSessionId(c))
 	if picked == nil && fallback != nil {
 		picked = fallback
 		common.SysLog(fmt.Sprintf("gateway: all providers in cooldown, planning %s via provider %s with configured backoff",
@@ -258,7 +264,11 @@ func BuildGatewayPlan(c *gin.Context, cfg *GatewayYaml, clientId, taskId, groupN
 // its provider's cooldown state — used by BuildGatewayPlan when every
 // provider is cooling down so the request keeps the plan (and its configured
 // retry/backoff) instead of dropping to the zero-backoff native path.
-func pickPlanCandidate(cands []*Candidate) (picked, fallback *Candidate) {
+func pickPlanCandidate(cands []*Candidate, sessionId ...string) (picked, fallback *Candidate) {
+	sid := ""
+	if len(sessionId) > 0 {
+		sid = sessionId[0]
+	}
 	for _, cand := range cands {
 		if cand == nil || cand.ChannelId <= 0 {
 			continue
@@ -267,6 +277,12 @@ func pickPlanCandidate(cands []*Candidate) (picked, fallback *Candidate) {
 			fallback = cand
 		}
 		if IsProviderInCooldown(cand.ProviderId) {
+			continue
+		}
+		// Session avoidance demotes the candidate (soft): it is skipped while
+		// another candidate is available, but fallback still keeps the first
+		// channel-bound candidate so a fully avoided plan keeps serving.
+		if IsSessionAvoided(sid, cand.ProviderId, cand.ActualModel) {
 			continue
 		}
 		return cand, fallback

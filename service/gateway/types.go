@@ -158,6 +158,18 @@ type ProviderSwitch struct {
 	CooldownPeriod   int `yaml:"cooldownPeriod"` // seconds
 	FailureThreshold int `yaml:"failureThreshold"`
 	FailureWindow    int `yaml:"failureWindow"` // seconds
+	// ProbeOnCooldown enables the active probe gate: reaching the failure
+	// threshold parks the provider in a pending probe state instead of a fixed
+	// cooldown, and an asynchronous probe decides success (reset) or failure
+	// (real cooldown). nil defaults to true.
+	ProbeOnCooldown *bool `yaml:"probeOnCooldown"`
+	// ProbeTimeoutSec bounds how long a pending probe may stay unresolved
+	// before it converts to a real cooldown. <=0 defaults to 10.
+	ProbeTimeoutSec int `yaml:"probeTimeoutSec"`
+	// SessionAvoidTTLSeconds is how long a session avoids a provider+model
+	// pair after a successful probe proves the channel healthy while the
+	// session kept failing. <=0 defaults to 300.
+	SessionAvoidTTLSeconds int `yaml:"sessionAvoidTtlSeconds"`
 }
 
 // GlobalRetry - global retry limits.
@@ -465,6 +477,14 @@ type ProviderHealth struct {
 	FailureCount       int
 	CooldownUntil      time.Time
 	FailureWindowStart time.Time
+	// ProbePending marks a provider parked by the probe gate while an async
+	// probe is in flight. It counts as cooling down until resolved or expired.
+	ProbePending      bool
+	ProbePendingUntil time.Time
+	// Epoch is bumped on every state transition (reset, probe resolve, pending
+	// expiry). A probe result is accepted only when its captured epoch still
+	// matches, so a late result cannot undo a newer reset or cooldown.
+	Epoch uint64
 }
 
 // ApplyResult from SaveConfig.

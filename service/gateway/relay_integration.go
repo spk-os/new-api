@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"net/http"
 	"strconv"
 	"time"
 
@@ -119,16 +120,50 @@ func GetProviderSwitchDelay(plan *GatewayPlan) time.Duration {
 // RecordProviderFailureForChannel maps a channel ID to its provider ID via
 // the gateway plan's candidate list and records a provider-level failure.
 // No-op when no plan exists or the channel is not in the plan.
-func RecordProviderFailureForChannel(c *gin.Context, channelId int) {
+//
+// statusCode classifies the failure: 5xx, 408 and 0 (no HTTP status, e.g.
+// transport error) are probe-eligible and go through the probe gate when
+// enabled, while client/quota/rate-limit errors (401/402/403/429/400) use the
+// plain threshold cooldown path.
+func RecordProviderFailureForChannel(c *gin.Context, channelId int, statusCode int) {
 	plan := GetGatewayPlanFromContext(c)
 	if plan == nil {
 		return
 	}
 	for _, cand := range plan.Candidates {
-		if cand != nil && cand.ChannelId == channelId {
-			RecordProviderFailure(cand.ProviderId)
-			return
+		if cand == nil || cand.ChannelId != channelId {
+			continue
 		}
+		probeEligible := statusCode >= 500 || statusCode == http.StatusRequestTimeout || statusCode == 0
+		if probeEligible {
+			if enabled, _, _ := probeDefaults(); enabled {
+				if triggered, epoch := RecordProviderFailureProbeGate(cand.ProviderId); triggered {
+					launchProviderProbe(cand.ProviderId, epoch, channelId, cand.ActualModel, contextSessionId(c))
+				}
+				return
+			}
+		}
+		RecordProviderFailure(cand.ProviderId)
+		return
+	}
+}
+
+// RecordProviderSuccessForChannel maps a channel ID to its provider ID via the
+// gateway plan's candidate list and records a provider-level success: the
+// provider's failure state is reset and any session avoidance for the pair is
+// cleared. No-op when no plan exists or the channel is not in the plan.
+func RecordProviderSuccessForChannel(c *gin.Context, channelId int) {
+	plan := GetGatewayPlanFromContext(c)
+	if plan == nil {
+		return
+	}
+	for _, cand := range plan.Candidates {
+		if cand == nil || cand.ChannelId != channelId {
+			continue
+		}
+		ResetProviderHealth(cand.ProviderId)
+		ClearSessionAvoid(contextSessionId(c), cand.ProviderId, cand.ActualModel)
+		return
 	}
 }
 
@@ -184,7 +219,11 @@ func IsModelChainRequest(plan *GatewayPlan) bool {
 // hard cap DOES filter: it is an admin constraint, not a failure signal, and
 // a capped provider must not receive any new attempt (see nextChainCandidate).
 func NextChainCandidate(c *gin.Context, plan *GatewayPlan, failedChannelId int) (*Candidate, bool) {
-	next := nextChainCandidate(plan, recordAttempts(c, failedChannelId))
+	sessionId := ""
+	if c != nil {
+		sessionId = contextSessionId(c)
+	}
+	next := nextChainCandidate(plan, recordAttempts(c, failedChannelId), sessionId)
 	if next == nil {
 		return nil, false
 	}
@@ -335,17 +374,22 @@ func recordAttempt(c *gin.Context, cand *Candidate) {
 
 // nextChainCandidate picks the failover target of a chain request, or nil when
 // the chain is exhausted. See NextChainCandidate for the skipping rules.
-func nextChainCandidate(plan *GatewayPlan, attempts chainAttempts) *Candidate {
+//
+// Session avoidance is a soft preference: the first pass skips candidates the
+// session avoids; when every eligible candidate is avoided the second pass
+// ignores avoidance (all other skip rules unchanged) so the chain never loses
+// its last option.
+func nextChainCandidate(plan *GatewayPlan, attempts chainAttempts, sessionId string) *Candidate {
 	if !IsModelChainRequest(plan) {
 		return nil
 	}
 	tierRequest := plan.TierRequest != ""
-	for _, cand := range plan.Candidates {
+	usable := func(cand *Candidate, ignoreAvoid bool) bool {
 		if cand == nil || (cand.ChannelId <= 0 && cand.FailoverChannelId <= 0) {
-			continue
+			return false
 		}
 		if !tierRequest && !cand.OrderedChain {
-			continue
+			return false
 		}
 		// An already-tried model is always skipped: several models of one
 		// provider share a channel, so the channel id alone cannot tell them
@@ -354,15 +398,28 @@ func nextChainCandidate(plan *GatewayPlan, attempts chainAttempts) *Candidate {
 		// is to the next model, which the same channel serves under its own
 		// upstream identity.
 		if attempts.models[cand.ChainKey()] || (tierRequest && attempts.channels[cand.ChannelId]) {
-			continue
+			return false
 		}
 		// daily_token_max is a hard admin cap, unlike cooldown: a provider
 		// that exhausted today's cap must not receive any new attempt, even
 		// through chain failover (usage may cross the cap mid-request).
 		if providerDailyMaxExceeded(cand.ProviderId) {
-			continue
+			return false
 		}
-		return cand
+		if !ignoreAvoid && IsSessionAvoided(sessionId, cand.ProviderId, cand.ActualModel) {
+			return false
+		}
+		return true
+	}
+	for _, cand := range plan.Candidates {
+		if usable(cand, false) {
+			return cand
+		}
+	}
+	for _, cand := range plan.Candidates {
+		if usable(cand, true) {
+			return cand
+		}
 	}
 	return nil
 }
@@ -388,6 +445,57 @@ const useModelContextKey = "_gateway_use_model"
 // request's tried set. Called once an attempt for that model has started.
 func RecordUsedModel(c *gin.Context, cand *Candidate) {
 	recordAttempt(c, cand)
+}
+
+// NextPlanRetryChannel returns the plan-ordered retry target for a
+// non-chain gateway request whose attempt on failedChannelId just failed.
+// It walks plan.Candidates in the plan's priority order and returns the
+// first usable candidate: not the failed channel, not already tried in
+// this request ("use_channel"), not channel-cooled (excludeChannelIds),
+// not capped by daily_token_max, on an enabled channel, and not avoided by
+// the request's session. A provider in cooldown or avoided by the session
+// is demoted, not excluded — when every remaining candidate sits on a
+// cooling or avoided provider the first otherwise-usable one is returned
+// anyway (mirrors BuildGatewayPlan: cooldown never removes the last
+// option). Session avoidance is re-read live because a probe may have bound
+// the session mid-retry. Returns false for chain requests (they keep
+// NextChainCandidate semantics) or when the plan has no usable candidate
+// left, in which case the caller falls back to the native channel reselection.
+func NextPlanRetryChannel(c *gin.Context, plan *GatewayPlan, failedChannelId int, excludeChannelIds map[int]bool) (*Candidate, bool) {
+	if plan == nil || IsModelChainRequest(plan) {
+		return nil, false
+	}
+	tried := triedTierChannelIds(c, failedChannelId)
+	sessionId := ""
+	if c != nil {
+		sessionId = contextSessionId(c)
+	}
+	var fallback *Candidate
+	for _, cand := range plan.Candidates {
+		if cand == nil || cand.ChannelId <= 0 {
+			continue
+		}
+		if tried[cand.ChannelId] || excludeChannelIds[cand.ChannelId] {
+			continue
+		}
+		if providerDailyMaxExceeded(cand.ProviderId) {
+			continue
+		}
+		if ch, err := model.CacheGetChannel(cand.ChannelId); err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		if IsProviderInCooldown(cand.ProviderId) || IsSessionAvoided(sessionId, cand.ProviderId, cand.ActualModel) {
+			if fallback == nil {
+				fallback = cand
+			}
+			continue
+		}
+		return cand, true
+	}
+	if fallback == nil {
+		return nil, false
+	}
+	return fallback, true
 }
 
 // NextTierCandidate is the tier-only entry point kept for callers that

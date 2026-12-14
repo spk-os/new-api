@@ -241,7 +241,33 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 					logger.LogInfo(c, fmt.Sprintf("retry %d/%d: provider switch delay %v", retryParam.GetRetry(), effectiveMaxRetries, delay))
 					time.Sleep(delay)
 				}
-				channel, channelErr = getChannel(c, relayInfo, retryParam)
+				// Gateway plan: a non-chain request still carries its provider-priority
+				// candidate list — retry along it instead of the native random
+				// reselection, which knows nothing about provider order and jumps to a
+				// lower-priority provider while higher-priority ones are healthy
+				// (2026-12-14 incident: deveco #26 failed -> random wb_3633 while three
+				// deveco channels were healthy in the plan).
+				if channel == nil && gwPlan != nil {
+					cooldownIds := service.GetCooldownChannelIds()
+					cooldownSet := make(map[int]bool, len(cooldownIds))
+					for _, id := range cooldownIds {
+						cooldownSet[id] = true
+					}
+					if cand, ok := gateway.NextPlanRetryChannel(c, gwPlan, lastChannelId, cooldownSet); ok {
+						if nextCh, chErr := model.CacheGetChannel(cand.ChannelId); chErr == nil && nextCh != nil && nextCh.Status == common.ChannelStatusEnabled {
+							logger.LogInfo(c, fmt.Sprintf("retry %d/%d: plan failover: provider %s (channel #%d %s)",
+								retryParam.GetRetry(), effectiveMaxRetries, cand.ProviderId, nextCh.Id, nextCh.Name))
+							service.RequestPolicy(c).BeginAttempt(nextCh, relayInfo.UsingGroup)
+							if setupErr := middleware.SetupContextForSelectedChannel(c, nextCh, relayInfo.OriginModelName); setupErr == nil {
+								gateway.RecordUsedModel(c, cand)
+								channel = nextCh
+							}
+						}
+					}
+				}
+				if channel == nil {
+					channel, channelErr = getChannel(c, relayInfo, retryParam)
+				}
 				triedKeyIndices = make(map[int]bool)
 			}
 		} else {
@@ -308,6 +334,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			service.RecordChannelSuccess(channel.Id)
+			gateway.RecordProviderSuccessForChannel(c, channel.Id)
 			return
 		}
 
@@ -608,7 +635,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	// 记日志）。401/402/403/429/5xx 仍按原规则（鉴权禁用、限流/配额/服务端冷却）。
 	if err.StatusCode != http.StatusBadRequest && !deveco.IsBodyTooLargeError(err) {
 		service.RecordChannelFailure(channelError.ChannelId, err.StatusCode)
-		gateway.RecordProviderFailureForChannel(c, channelError.ChannelId)
+		gateway.RecordProviderFailureForChannel(c, channelError.ChannelId, err.StatusCode)
 	}
 	// Quota exhaustion is unrecoverable for this provider until the quota
 	// cycle resets — cool it down immediately (both provider-level for the
@@ -909,6 +936,7 @@ func executeTaskSubmissionWith(
 		if taskErr == nil {
 			diagnostics.attemptSucceeded(retryParam.GetRetry()+1, result)
 			service.RecordChannelSuccess(channel.Id)
+			gateway.RecordProviderSuccessForChannel(c, channel.Id)
 			break
 		}
 

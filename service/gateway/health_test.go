@@ -98,8 +98,8 @@ func TestResetProviderHealth_ClearsState(t *testing.T) {
 	if IsProviderInCooldown("zen") {
 		t.Fatal("cooldown should be cleared after reset")
 	}
-	if GetProviderHealth("zen") != nil {
-		t.Fatal("health entry should be removed after reset")
+	if h := GetProviderHealth("zen"); h == nil || h.FailureCount != 0 {
+		t.Fatalf("health entry should be kept with cleared count after reset, got %+v", h)
 	}
 }
 

@@ -370,6 +370,7 @@ func InitResources() error {
 			return gateway.SyncCost(cfg.Cost)
 		},
 	)
+	gateway.ChannelProbeFunc = controller.ProbeChannelForGateway
 	gateway.InitGatewayConfig()
 	// 网关配置热载后重注册内容日志目录（gateway 不能 import service，经回调注入）。
 	gateway.OnConfigSwap = service.RegisterContentLogDirs
