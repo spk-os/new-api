@@ -41,8 +41,8 @@ const (
 // peekDevecoInStreamError 窥视 resp.Body 首部判定是否为"HTTP 200 流内错误"。
 // 命中时关闭 body 并返回 502 NewAPIError（502 在默认重试状态码范围内，且
 // 渠道自动禁用全局关闭，映射为 502 不会误 ban 渠道）；此时尚未向客户端写
-// 任何字节，重试安全。例外：过载签名 + 出站请求体 >30 万字节返回 413 +
-// skipRetry 终态拒绝（见 constant.go 判据依据）。未命中时窥视过的字节经
+// 任何字节，重试安全。例外：限流签名（过载 / busy）+ 出站请求体 >30 万字节返回
+// 413 + skipRetry 终态拒绝（见 constant.go 判据依据）。未命中时窥视过的字节经
 // MultiReader 原样交还，后续处理读到的流与原始字节完全一致。
 func peekDevecoInStreamError(c *gin.Context, resp *http.Response) *types.NewAPIError {
 	if resp == nil || resp.Body == nil {
@@ -107,12 +107,13 @@ loop:
 		// 兜底。网关侧首见即告警只会产生噪声——2026-12-12 ch23 4016 首见告警后
 		// 55 分钟 cron 自动恢复，期间用户无需做任何事。告警收敛到看门狗的
 		// 「自动恢复失败」口径（含需要登录哪个账号）。
-		// 「过载签名 + 请求体超限」两个条件同时成立才终态拒绝：只按体积硬拦会
-		// 误杀 4385 条 >30 万字节但成功的正常请求（判据依据见 constant.go）。
-		// 413 + skipRetry 让重试决策直接 stop，且 perf_metrics 把 413 归为
-		// Ignored，不把客户端自身的问题算成渠道健康度样本。
+		// 「限流签名（过载 / busy）+ 请求体超限」两个条件同时成立才终态拒绝：只按
+		// 体积硬拦会误杀 4385 条 >30 万字节但成功的正常请求（判据依据与已知代价见
+		// constant.go）。413 + skipRetry 让重试决策直接 stop，且 perf_metrics 把
+		// 413 归为 Ignored，不把客户端自身的问题算成渠道健康度样本。
 		bodyBytes := c.GetInt64(devecoRequestBodyBytesKey)
-		if strings.Contains(errDetail, devecoOverloadedSignature) && bodyBytes > devecoBodyTooLargeBytes {
+		rateLimited := strings.Contains(errDetail, devecoOverloadedSignature) || strings.Contains(errDetail, devecoBusySignature)
+		if rateLimited && bodyBytes > devecoBodyTooLargeBytes {
 			return types.NewOpenAIError(
 				fmt.Errorf("Request body is too largger: %s (request body %d bytes > %d bytes limit)",
 					errDetail, bodyBytes, devecoBodyTooLargeBytes),

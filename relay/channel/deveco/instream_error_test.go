@@ -197,80 +197,103 @@ const devecoOverloaded403Stream = "id: 0\n" +
 	"data: {\"error\":{\"message\":\"Built-in model service is currently overloaded. Please retry later or set up a custom model.\",\"type\":\"ModelServiceRateLimit\",\"code\":\"403\"}}\n" +
 	"\n"
 
-// TestPeekOverloadedWithOversizedBodyFailsFast 锁定合取判据的正例：过载签名 +
-// 出站请求体 >30 万字节 → 413 终态拒绝、不重试，日志短语为 Request body is too largger。
-func TestPeekOverloadedWithOversizedBodyFailsFast(t *testing.T) {
-	resp, closed := devecoPeekTestResponse(t, devecoOverloaded403Stream, "text/event-stream")
-	c := devecoPeekTestContext(t)
-	c.Set(devecoRequestBodyBytesKey, int64(609582)) // 生产那笔请求的实际出站字节数
-
-	apiErr := peekDevecoInStreamError(c, resp)
-
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
-	assert.Equal(t, ErrorCodeRequestBodyTooLarge, apiErr.GetErrorCode())
-	assert.True(t, types.IsSkipRetryError(apiErr), "请求体过大必须不重试")
-	assert.True(t, IsBodyTooLargeError(apiErr))
-	assert.Contains(t, apiErr.Error(), "Request body is too largger")
-	assert.Contains(t, apiErr.Error(), "609582")
-	assert.Contains(t, apiErr.Error(), devecoOverloadedSignature)
-	// 落库的 content 取自脱敏后的消息，短语与字节数都不能被脱敏吃掉
-	assert.Contains(t, apiErr.MaskSensitiveErrorWithStatusCode(), "Request body is too largger")
-	assert.Equal(t, 1, *closed, "error path must close the upstream body")
+// devecoRateLimitStreams 两个限流签名的真实流体与生产实测出站字节数：
+// overloaded 取 2026-12-08 那笔 609582，busy 取 2026-12-14 请求
+// 202612140244316020047168268d9d6z7Oujid0 的 758104（11 次重试跨 4 渠道全败）。
+var devecoRateLimitStreams = []struct {
+	name      string
+	stream    string
+	signature string
+	bodyBytes int64
+}{
+	{"overloaded", devecoOverloaded403Stream, devecoOverloadedSignature, 609582},
+	{"busy", devecoBusy403Stream, devecoBusySignature, 758104},
 }
 
-// TestPeekOverloadedBodySizeBoundary 阈值严格大于：等于 30 万不算超限。
-func TestPeekOverloadedBodySizeBoundary(t *testing.T) {
-	for _, tc := range []struct {
-		size         int64
-		wantFastFail bool
-	}{
-		{devecoBodyTooLargeBytes - 1, false},
-		{devecoBodyTooLargeBytes, false},
-		{devecoBodyTooLargeBytes + 1, true},
-	} {
-		t.Run(strconv.FormatInt(tc.size, 10), func(t *testing.T) {
-			resp, _ := devecoPeekTestResponse(t, devecoOverloaded403Stream, "text/event-stream")
+// TestPeekRateLimitSignatureWithOversizedBodyFailsFast 锁定合取判据的正例：限流
+// 签名 + 出站请求体 >30 万字节 → 413 终态拒绝、不重试，日志短语为 Request body is too largger。
+func TestPeekRateLimitSignatureWithOversizedBodyFailsFast(t *testing.T) {
+	for _, tc := range devecoRateLimitStreams {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, closed := devecoPeekTestResponse(t, tc.stream, "text/event-stream")
 			c := devecoPeekTestContext(t)
-			c.Set(devecoRequestBodyBytesKey, tc.size)
+			c.Set(devecoRequestBodyBytesKey, tc.bodyBytes)
 
 			apiErr := peekDevecoInStreamError(c, resp)
 
 			require.NotNil(t, apiErr)
-			assert.Equal(t, tc.wantFastFail, IsBodyTooLargeError(apiErr))
-			assert.Equal(t, tc.wantFastFail, types.IsSkipRetryError(apiErr))
-			if tc.wantFastFail {
-				assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
-			} else {
-				assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
-			}
+			assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
+			assert.Equal(t, ErrorCodeRequestBodyTooLarge, apiErr.GetErrorCode())
+			assert.True(t, types.IsSkipRetryError(apiErr), "请求体过大必须不重试")
+			assert.True(t, IsBodyTooLargeError(apiErr))
+			assert.Contains(t, apiErr.Error(), "Request body is too largger")
+			assert.Contains(t, apiErr.Error(), strconv.FormatInt(tc.bodyBytes, 10))
+			assert.Contains(t, apiErr.Error(), tc.signature)
+			// 落库的 content 取自脱敏后的消息，短语与字节数都不能被脱敏吃掉
+			assert.Contains(t, apiErr.MaskSensitiveErrorWithStatusCode(), "Request body is too largger")
+			assert.Equal(t, 1, *closed, "error path must close the upstream body")
 		})
 	}
 }
 
-// TestPeekOverloadedWithUnknownBodySizeStaysRetryable 取不到出站尺寸时退回原有
-// 502 可重试路径，不单凭过载签名就终态拒绝。
-func TestPeekOverloadedWithUnknownBodySizeStaysRetryable(t *testing.T) {
-	resp, _ := devecoPeekTestResponse(t, devecoOverloaded403Stream, "text/event-stream")
+// TestPeekRateLimitBodySizeBoundary 阈值严格大于：等于 30 万不算超限（两个签名同阈值）。
+func TestPeekRateLimitBodySizeBoundary(t *testing.T) {
+	for _, stream := range devecoRateLimitStreams {
+		for _, tc := range []struct {
+			size         int64
+			wantFastFail bool
+		}{
+			{devecoBodyTooLargeBytes - 1, false},
+			{devecoBodyTooLargeBytes, false},
+			{devecoBodyTooLargeBytes + 1, true},
+		} {
+			t.Run(stream.name+"/"+strconv.FormatInt(tc.size, 10), func(t *testing.T) {
+				resp, _ := devecoPeekTestResponse(t, stream.stream, "text/event-stream")
+				c := devecoPeekTestContext(t)
+				c.Set(devecoRequestBodyBytesKey, tc.size)
 
-	apiErr := peekDevecoInStreamError(devecoPeekTestContext(t), resp)
+				apiErr := peekDevecoInStreamError(c, resp)
 
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
-	assert.False(t, types.IsSkipRetryError(apiErr))
-	assert.False(t, IsBodyTooLargeError(apiErr))
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tc.wantFastFail, IsBodyTooLargeError(apiErr))
+				assert.Equal(t, tc.wantFastFail, types.IsSkipRetryError(apiErr))
+				if tc.wantFastFail {
+					assert.Equal(t, http.StatusRequestEntityTooLarge, apiErr.StatusCode)
+				} else {
+					assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+				}
+			})
+		}
+	}
 }
 
-// TestPeekOtherInStreamErrorsUnaffectedByOversizedBody 4016 与 busy-403 即使
-// 请求体超限也保持原有 502 可重试语义——它们不是请求体大小的问题。
+// TestPeekRateLimitWithUnknownBodySizeStaysRetryable 取不到出站尺寸时退回原有
+// 502 可重试路径，不单凭限流签名就终态拒绝。
+func TestPeekRateLimitWithUnknownBodySizeStaysRetryable(t *testing.T) {
+	for _, tc := range devecoRateLimitStreams {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, _ := devecoPeekTestResponse(t, tc.stream, "text/event-stream")
+
+			apiErr := peekDevecoInStreamError(devecoPeekTestContext(t), resp)
+
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+			assert.False(t, types.IsSkipRetryError(apiErr))
+			assert.False(t, IsBodyTooLargeError(apiErr))
+		})
+	}
+}
+
+// TestPeekOtherInStreamErrorsUnaffectedByOversizedBody 4016 与非 JSON 的 event: error
+// 即使请求体超限也保持原有 502 可重试语义——它们不是请求体大小的问题。
 func TestPeekOtherInStreamErrorsUnaffectedByOversizedBody(t *testing.T) {
 	for _, body := range []string{
 		"{\"errorCode\":4016,\"errorMsg\":\"invalid accessToken.\",\"session\":{}}",
-		devecoBusy403Stream,
+		"event: error\ndata: internal failure\n\n",
 	} {
 		resp, _ := devecoPeekTestResponse(t, body, "text/event-stream")
 		c := devecoPeekTestContext(t)
-		c.Set(devecoRequestBodyBytesKey, int64(609582))
+		c.Set(devecoRequestBodyBytesKey, int64(758104))
 
 		apiErr := peekDevecoInStreamError(c, resp)
 

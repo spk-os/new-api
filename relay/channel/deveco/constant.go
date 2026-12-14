@@ -27,12 +27,25 @@ var ModelList = []string{
 // 60 万字节的请求打到 deveco 后，上游在 HTTP 200 流内回 "Built-in model service
 // is currently overloaded"，网关按 502 重试 11 次跨 4 个渠道、耗时 723s 仍全败。
 //
-// 判据是"过载签名 + 请求体超限"两个条件同时成立，而不是单看体积：12-06~12-08
-// 的 7361 条 deveco 记录里，含该签名的 55 条请求体全部 >53 万字节，而不含该签名
+// 判据是"限流签名 + 请求体超限"两个条件同时成立，而不是单看体积：12-06~12-08
+// 的 7361 条 deveco 记录里，含过载签名的 55 条请求体全部 >53 万字节，而不含该签名
 // 的记录中有 4385 条 >30 万字节且基本都成功——只按体积硬拦会误杀这批正常请求。
+//
+// 2026-12-14 追加 busy 签名（请求 202612140244316020047168268d9d6z7Oujid0：出站
+// 758104 字节，上游回 "The server is busy."，11 次重试跨 4 个渠道全败）。两个签名
+// 都是 ModelServiceRateLimit，区别只在上游文案，故共用同一阈值与终态错误码。
+//
+// 已知代价（用户 2026-12-14 明确裁定按 30 万阈值接受）：busy 是按账号的瞬时限流，
+// 换账号常能救活大请求。近 7 天含 busy 签名的 279 条最终成功记录里有 8 条出站
+// >30 万字节（329586~781187，分别在第 2~9 次尝试才成功），本判据会把这批请求
+// 直接拒掉；同期 37 条终态失败里 24 条 >30 万字节可被快速拒绝。没有更早的判别点
+// ——失败那批也是跑满 11 次才确定无解，调高阈值只能改变比例不能消除误杀。
 const (
 	// devecoOverloadedSignature 上游"内置模型服务过载"的响应签名。
 	devecoOverloadedSignature = "Built-in model service is currently overloaded"
+
+	// devecoBusySignature 上游"服务繁忙"的响应签名（同为 ModelServiceRateLimit）。
+	devecoBusySignature = "The server is busy."
 
 	// devecoBodyTooLargeBytes 判定请求体过大的出站字节阈值（严格大于才算超限）。
 	devecoBodyTooLargeBytes = 300_000
