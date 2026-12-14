@@ -20,6 +20,9 @@
 #   登录态已失效」——--check 会区分这两种，前者是现在就要登录，后者是下次续期才需要）；
 #   1 其它失败（网络/网关）
 # 凭据全程不回显：只输出长度与 md5 前 8 位。
+# 用 sh/dash 调用时自动改回 bash：dash 不支持 set -o pipefail 与数组，
+# 直接 `sh deveco-recover.sh` 会在第 23 行报 Illegal option -o pipefail。
+if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
 set -uo pipefail
 
 ROOT="/work/spk-os/soft/basic/new-api"
