@@ -19,6 +19,10 @@ package gateway
 //	→ 1~8 点优先 hy4-preview；18 点到次日 08 点与 12~14 点优先
 //	  deepseek-v4.1-flash（两个窗口共享一个模型），其余小时无裸条目
 //	  可退，按配置顺序取第一条（hy4-preview）。
+//
+// 模型名尾部可用一对括号声明推理档位（effort）："hw_glm-5.3(high)"。括号
+// 只认 none/minimal/low/medium/high/xhigh/max，写错在配置保存时即报错；
+// 档位是逐条目的，逗号后的 failover 目标各自独立，不写就是"不配置"。
 
 import (
 	"fmt"
@@ -26,6 +30,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 )
 
 // timeWindowNowFunc 是可替换时钟，测试用它驱动时间切换（与
@@ -38,6 +44,42 @@ var timeWindowNowFunc = time.Now
 type timeWindowEntry struct {
 	Windows [][2]int
 	Model   string
+	// Effort 是模型名尾部括号里声明的推理档位（none/minimal/low/medium/
+	// high/xhigh/max），空串表示条目没有配置档位。Model 已剥掉括号后缀，
+	// 始终是可路由的纯模型名。
+	Effort string
+}
+
+// effortSuffixRe 匹配模型名末尾的 "(档位)"；括号内不允许再嵌套括号。
+var effortSuffixRe = regexp.MustCompile(`\(([^()]*)\)$`)
+
+// splitEffortSuffix 从模型名尾部剥出括号档位，返回纯模型名与档位。模型名
+// 不以括号结尾时原样返回、档位为空。括号里的值不是合法档位时报错，而不是
+// 把它当作模型名的一部分——静默带着括号去路由只会得到一个查无此模型的 503。
+func splitEffortSuffix(model string) (string, string, error) {
+	m := effortSuffixRe.FindStringSubmatch(model)
+	if m == nil {
+		// 名字里有括号但结尾不是一个完整的 "(档位)"（如 "m(high"、"m)high("）：
+		// 必然是笔误，报错而不是按字面模型名保存后在运行期 503。
+		if strings.ContainsAny(model, "()") {
+			return "", "", fmt.Errorf("malformed effort suffix in %q: expected a trailing \"(effort)\"", model)
+		}
+		return model, "", nil
+	}
+	effort, err := kitreasoning.ParseEffort(m[1])
+	if err != nil || effort == "" {
+		return "", "", fmt.Errorf("invalid effort %q in %q: must be one of none/minimal/low/medium/high/xhigh/max", m[1], model)
+	}
+	base := strings.TrimSpace(model[:len(model)-len(m[0])])
+	if base == "" {
+		return "", "", fmt.Errorf("missing model name before effort %q", model)
+	}
+	// 剥掉一个括号后名字里还剩括号，说明写了两个档位（如 "m(high)(low)"）：
+	// 第二个必然是笔误，报错而不是把它当模型名的一部分去路由。
+	if strings.ContainsAny(base, "()") {
+		return "", "", fmt.Errorf("model name %q in %q must not contain parentheses", base, model)
+	}
+	return base, string(effort), nil
 }
 
 // hasWindow 报告条目是否携带时间窗。
@@ -50,8 +92,21 @@ func (e timeWindowEntry) hasWindow() bool {
 var timeWindowRe = regexp.MustCompile(`^\[(\d{1,2})-(\d{1,2})\]`)
 
 // parseTimeWindowEntry 解析单条 "…[HH-HH]model" 或裸 "model"：任意个
-// "[HH-HH]" 前缀组成窗口列表，剩余部分是模型名。窗口间允许空白。
+// "[HH-HH]" 前缀组成窗口列表，剩余部分是模型名。窗口间允许空白。模型名按
+// 字面保留（capability/alias 列表用），不识别括号档位。
 func parseTimeWindowEntry(s string) (timeWindowEntry, error) {
+	return parseModelEntry(s, false)
+}
+
+// parseEffortEntry 与 parseTimeWindowEntry 同，但额外识别模型名尾部的
+// "(档位)" 后缀，解析后存进 Effort，Model 只留纯模型名。model_name_mapping
+// 的 replacement 用它；其余列表（modelCapabilities、modelAliases）不认档位，
+// 模型名保持字面，避免悄悄改掉别人的路由目标。
+func parseEffortEntry(s string) (timeWindowEntry, error) {
+	return parseModelEntry(s, true)
+}
+
+func parseModelEntry(s string, withEffort bool) (timeWindowEntry, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return timeWindowEntry{}, fmt.Errorf("empty model entry")
@@ -83,22 +138,47 @@ func parseTimeWindowEntry(s string) (timeWindowEntry, error) {
 		if strings.HasPrefix(model, "[") {
 			return timeWindowEntry{}, fmt.Errorf("malformed time window in %q", s)
 		}
-		return timeWindowEntry{Windows: windows, Model: model}, nil
+		base, effort, err := splitEntryModel(model, withEffort)
+		if err != nil {
+			return timeWindowEntry{}, err
+		}
+		return timeWindowEntry{Windows: windows, Model: base, Effort: effort}, nil
 	}
 	if strings.HasPrefix(s, "[") {
 		return timeWindowEntry{}, fmt.Errorf("malformed time window in %q", s)
 	}
-	return timeWindowEntry{Model: s}, nil
+	base, effort, err := splitEntryModel(s, withEffort)
+	if err != nil {
+		return timeWindowEntry{}, err
+	}
+	return timeWindowEntry{Model: base, Effort: effort}, nil
+}
+
+func splitEntryModel(model string, withEffort bool) (string, string, error) {
+	if !withEffort {
+		return model, "", nil
+	}
+	return splitEffortSuffix(model)
 }
 
 // parseTimeWindowEntries 解析逗号分隔的条目列表（model_name_mapping 的
 // replacement）。空列表报错；任一条格式错误整体报错，调用方（validate）
 // 在配置保存时拦截。
 func parseTimeWindowEntries(s string) ([]timeWindowEntry, error) {
+	return parseEntries(s, false)
+}
+
+// parseEffortEntries 与 parseTimeWindowEntries 同，但每个条目额外识别模型名
+// 尾部的 "(档位)" 后缀。
+func parseEffortEntries(s string) ([]timeWindowEntry, error) {
+	return parseEntries(s, true)
+}
+
+func parseEntries(s string, withEffort bool) ([]timeWindowEntry, error) {
 	parts := strings.Split(s, ",")
 	entries := make([]timeWindowEntry, 0, len(parts))
 	for _, p := range parts {
-		e, err := parseTimeWindowEntry(p)
+		e, err := parseModelEntry(p, withEffort)
 		if err != nil {
 			return nil, err
 		}
@@ -163,23 +243,35 @@ func pickTimeWindowModel(entries []timeWindowEntry, now time.Time) string {
 // 去重保序（首个出现的位置为准）。裸列表（无任何窗口）返回全部条目，
 // 行为与配置顺序一致。
 func timeWindowChain(entries []timeWindowEntry, now time.Time) []string {
-	var chain []string
+	chain := timeWindowEntryChain(entries, now)
+	models := make([]string, 0, len(chain))
+	for _, e := range chain {
+		models = append(models, e.Model)
+	}
+	return models
+}
+
+// timeWindowEntryChain 是 timeWindowChain 的条目版：排序规则与去重口径完全
+// 相同（按模型名去重，首个出现的位置为准），但每个成员带着自己的档位，
+// failover 切到下一个模型时用的是那个模型自己的档位。
+func timeWindowEntryChain(entries []timeWindowEntry, now time.Time) []timeWindowEntry {
+	var chain []timeWindowEntry
 	seen := map[string]bool{}
-	add := func(model string) {
-		if model == "" || seen[model] {
+	add := func(e timeWindowEntry) {
+		if e.Model == "" || seen[e.Model] {
 			return
 		}
-		seen[model] = true
-		chain = append(chain, model)
+		seen[e.Model] = true
+		chain = append(chain, e)
 	}
 	for _, e := range entries {
 		if e.hasWindow() && e.rank(now) == 0 {
-			add(e.Model)
+			add(e)
 		}
 	}
 	for _, e := range entries {
 		if !e.hasWindow() {
-			add(e.Model)
+			add(e)
 		}
 	}
 	return chain

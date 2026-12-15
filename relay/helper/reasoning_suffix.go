@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
@@ -58,15 +60,43 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 		selected, diagnostics = overlayMappedModelModifiers(selected, upstreamParsed, diagnostics)
 	}
 
+	// The gateway's 档位 (model_name_mapping "(effort)" suffix or the built-in
+	// per-model default) is the admin's decision for the model this attempt is
+	// sent to, so it wins over both the client's reasoning fields and any
+	// modifier carried by the model name. It follows the model across chain
+	// failover because the gateway rewrites the key on every body-model rewrite.
+	gatewayEffort := false
+	if c != nil {
+		if raw := common.GetContextKeyString(c, constant.ContextKeyGatewayModelEffort); raw != "" {
+			if effort, err := reasoning.ParseEffort(raw); err == nil && effort != "" {
+				selected.intent = gatewayEffortIntent(effort)
+				selected.hasThinking = true
+				gatewayEffort = true
+			}
+		}
+	}
+
 	if selected.hasThinking {
 		explicit, explicitDiagnostics, err := explicitIntentFromRequest(info.Request)
 		if err != nil {
-			return reasoning.AsClientError(err)
-		}
-		diagnostics = append(diagnostics, explicitDiagnostics...)
-		diagnostics = append(diagnostics, modifierRequestOverrideDiagnostics(explicit, selected.intent)...)
-		if selected.intent.IncludeThoughts == nil {
-			selected.intent.IncludeThoughts = explicit.IncludeThoughts
+			if !gatewayEffort {
+				return reasoning.AsClientError(err)
+			}
+			// The client's fields are about to be discarded in favour of the
+			// gateway's effort, so a malformed one must not fail the request:
+			// without a gateway effort such a request was passed through
+			// untouched. Keep the request, note the discarded field.
+			diagnostics = append(diagnostics, modelModifierDiagnostic(
+				"gateway_effort_discarded_invalid_request_reasoning",
+				"thinking",
+				err.Error(),
+			))
+		} else {
+			diagnostics = append(diagnostics, explicitDiagnostics...)
+			diagnostics = append(diagnostics, modifierRequestOverrideDiagnostics(explicit, selected.intent)...)
+			if selected.intent.IncludeThoughts == nil {
+				selected.intent.IncludeThoughts = explicit.IncludeThoughts
+			}
 		}
 		info.ReasoningConversion = reasoning.StateFromIntent(selected.intent)
 	}
@@ -119,6 +149,16 @@ func ApplyReasoningModelSuffix(c *gin.Context, info *relaycommon.RelayInfo, outb
 	}
 	info.RecordConversionDiagnostics(diagnosticContext, diagnostics)
 	return nil
+}
+
+// gatewayEffortIntent turns a gateway-resolved effort into the modifier intent
+// that overrides the request: none disables thinking, any other level enables
+// it at that strength.
+func gatewayEffortIntent(effort reasoning.Effort) reasoning.Intent {
+	if effort == reasoning.EffortNone {
+		return reasoning.Intent{Mode: reasoning.ModeDisabled, Effort: reasoning.EffortNone, Source: reasoning.SourceSuffix}
+	}
+	return reasoning.Intent{Mode: reasoning.ModeEnabled, Effort: effort, Source: reasoning.SourceSuffix}
 }
 
 func parseRequestModelName(name string, opts *convmeta.Options) (parsedModelModifiers, error) {

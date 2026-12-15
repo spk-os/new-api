@@ -17,6 +17,17 @@ const (
 	// traceability.
 	ContextKeyModelMappedFrom ContextKey = "model_mapped_from"
 
+	// ContextKeyGatewayModelEffort carries the reasoning effort (档位) the
+	// gateway resolved for the model this request is being sent to: the
+	// "(effort)" suffix of a model_name_mapping entry, or the built-in
+	// per-model default. Empty/absent means the gateway has no opinion and the
+	// request keeps whatever the client sent. It overrides the client's own
+	// reasoning fields — a client that hard-codes an effort would otherwise
+	// make the admin's configured 档位 unreachable. Written by service/gateway
+	// on every body-model rewrite and read by
+	// relay/helper.ApplyReasoningModelSuffix.
+	ContextKeyGatewayModelEffort ContextKey = "_gateway_model_effort"
+
 	/* token related keys */
 	ContextKeyTokenUnlimited         ContextKey = "token_unlimited_quota"
 	ContextKeyTokenKey               ContextKey = "token_key"

@@ -70,8 +70,25 @@ func matchMapping(rules []string, model string) (replacement string, ok bool) {
 //     with no fallback.
 //
 // Duplicate models are kept once. A plain single-model replacement yields a
-// one-element chain.
+// one-element chain. An entry may carry an effort in parentheses
+// ("hw_glm-5.3(high)"); the returned models are always the bare routable
+// names and the effort travels separately (see matchMappingEntries).
 func matchMappingChain(rules []string, model string) ([]string, bool) {
+	entries, ok := matchMappingEntries(rules, model)
+	if !ok {
+		return nil, false
+	}
+	chain := make([]string, 0, len(entries))
+	for _, e := range entries {
+		chain = append(chain, e.Model)
+	}
+	return chain, true
+}
+
+// matchMappingEntries is matchMappingChain with each chain member keeping the
+// effort declared on its own entry. A failover to the next member therefore
+// switches to that member's effort, not the head's.
+func matchMappingEntries(rules []string, model string) ([]timeWindowEntry, bool) {
 	for _, rule := range rules {
 		pattern, repl := splitMappingRule(rule)
 		if pattern == "" || repl == "" {
@@ -80,11 +97,14 @@ func matchMappingChain(rules []string, model string) ([]string, bool) {
 		if !matchPattern(pattern, model) {
 			continue
 		}
-		entries, err := parseTimeWindowEntries(repl)
+		entries, err := parseEffortEntries(repl)
 		if err != nil || len(entries) == 0 {
-			return []string{repl}, true
+			// A rule that cannot parse is rejected at save time, so this only
+			// guards a runtime-loaded bad rule. Keep the historical literal
+			// fallback: the raw replacement is the chain.
+			return []timeWindowEntry{{Model: repl}}, true
 		}
-		chain := timeWindowChain(entries, timeWindowNowFunc())
+		chain := timeWindowEntryChain(entries, timeWindowNowFunc())
 		if len(chain) == 0 {
 			return nil, false
 		}
@@ -97,6 +117,11 @@ func matchMappingChain(rules []string, model string) ([]string, bool) {
 // context so the gateway strategy layer can expand a mapped request into a
 // failover chain. It is a request-scoped value, not a constant.ContextKey.
 const mappingChainContextKey = "_gateway_mapping_chain"
+
+// mappingEffortContextKey stores, per chain member, the effort its entry
+// declared ("_gateway_mapping_efforts": map[model]effort). Model names are
+// bare here, matching mappingChainContextKey.
+const mappingEffortContextKey = "_gateway_mapping_efforts"
 
 // mappingChainModels returns the chain recorded by ModelNameMappingMiddleware
 // for this request, or nil.
@@ -112,6 +137,29 @@ func mappingChainModels(c *gin.Context) []string {
 	return chain
 }
 
+// mappingEffort returns the effort the mapping entry declared for model, or
+// "" when the chain member carried none.
+func mappingEffort(c *gin.Context, model string) string {
+	if c == nil || model == "" {
+		return ""
+	}
+	v, ok := c.Get(mappingEffortContextKey)
+	if !ok {
+		return ""
+	}
+	efforts, _ := v.(map[string]string)
+	return efforts[model]
+}
+
+// defaultModelEfforts 是内置的模型默认档位：映射条目没写档位时，这些模型
+// 固定按此档位发往上游（deepseek-v4.1-flash → max），覆盖客户端自带的
+// reasoning 字段——实测 agent-coder 的请求 100% 自带 reasoning_effort=high，
+// 只在客户端没声明时才生效的话这个默认永远不会被用到。其余模型不在表里，
+// 映射条目也没写括号时保持 agent 自己的默认。
+var defaultModelEfforts = map[string]string{
+	"deepseek-v4.1-flash": "max",
+}
+
 // ModelNameMappingMiddleware rewrites the request body `model` field per the
 // configured mapping rules before gateway routing and channel selection. It
 // is a new-api-global capability (not gated by GatewayRoutingEnabled) so
@@ -121,31 +169,56 @@ func mappingChainModels(c *gin.Context) []string {
 // parses, whitelists, and bills against the mapped name.
 //
 // Replacement values support the "[HH-HH]model" time-window syntax — the
-// active window's model is resolved per request time (see time_window.go).
+// active window's model is resolved per request time (see time_window.go) —
+// and a trailing "(effort)" on any entry, which pins the reasoning effort
+// (none/minimal/low/medium/high/xhigh/max) for that model.
 //
 // Register this middleware on relay routes BEFORE GatewayStrategyMiddleware
 // and Distribute, so the strategy layer and channel selection both see the
-// mapped model. No-op when there is no body `model` field or no rule matches.
+// mapped model. No-op when there is no body `model` field; a request whose
+// model matches no rule is not rewritten, but the built-in per-model default
+// effort still applies to it.
 func ModelNameMappingMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		rules := effectiveMappingRules()
-		if len(rules) == 0 {
-			c.Next()
-			return
-		}
 		model := requestedModelFrom(c)
 		if model == "" {
 			c.Next()
 			return
 		}
-		chain, ok := matchMappingChain(rules, model)
-		if !ok || len(chain) == 0 || chain[0] == model {
+		rules := effectiveMappingRules()
+		if len(rules) == 0 {
+			setModelEffortContext(c, model)
+			c.Next()
+			return
+		}
+		entries, ok := matchMappingEntries(rules, model)
+		if !ok || len(entries) == 0 {
+			setModelEffortContext(c, model)
+			c.Next()
+			return
+		}
+		chain := make([]string, 0, len(entries))
+		efforts := map[string]string{}
+		for _, e := range entries {
+			chain = append(chain, e.Model)
+			if e.Effort != "" {
+				efforts[e.Model] = e.Effort
+			}
+		}
+		if len(efforts) > 0 {
+			c.Set(mappingEffortContextKey, efforts)
+		}
+		if entries[0].Model == model {
+			// 规则把模型映射到它自己：body 不改写、不记映射来源，但条目声明的
+			// 档位仍然生效（"m:m(low)" 是给某个模型单独定档位的写法）。
+			setModelEffortContext(c, model)
 			c.Next()
 			return
 		}
 		// The remaining models of the chain are the failover targets when the
 		// first one fails; the gateway strategy layer turns them into an
-		// ordered candidate chain.
+		// ordered candidate chain. Their efforts travel alongside so a failover
+		// switches effort together with the model.
 		if len(chain) > 1 {
 			c.Set(mappingChainContextKey, chain)
 		}
@@ -156,4 +229,17 @@ func ModelNameMappingMiddleware() gin.HandlerFunc {
 		rewriteRequestBodyModel(c, chain[0])
 		c.Next()
 	}
+}
+
+// setModelEffortContext records the effort the relay layer must apply for the
+// model the body now names: the effort its mapping entry declared, or else the
+// built-in per-model default. Called from rewriteRequestBodyModel so the
+// effort follows every model switch (mapping, plan pick, chain/tier failover)
+// and never leaves the previous model's effort behind.
+func setModelEffortContext(c *gin.Context, model string) {
+	effort := mappingEffort(c, model)
+	if effort == "" {
+		effort = defaultModelEfforts[model]
+	}
+	common.SetContextKey(c, constant.ContextKeyGatewayModelEffort, effort)
 }

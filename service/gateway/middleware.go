@@ -494,6 +494,12 @@ func rewriteRequestBodyModel(c *gin.Context, actualModel string) {
 	if err != nil {
 		return
 	}
+	// The effort context follows the model whichever rewrite this is (mapping
+	// hit, plan pick, chain or tier failover), so a failover never keeps the
+	// previous model's effort. It is set only once the body really names the
+	// new model: an early return above left the body on the previous model, and
+	// the effort must stay on that model's too.
+	setModelEffortContext(c, actualModel)
 	c.Set(common.KeyBodyStorage, newStorage)
 	c.Request.Body = io.NopCloser(newStorage)
 }

@@ -607,3 +607,144 @@ func TestApplyReasoningModelSuffixPreservesGpt51CodexMax(t *testing.T) {
 	assert.Nil(t, info.ReasoningConversion)
 	assert.Equal(t, "gpt-5.1-codex-max", hostreasoning.BaseModelName("gpt-5.1-codex-max"))
 }
+
+// 网关档位（model_name_mapping 的 "(档位)" 后缀 / 内置默认）经
+// constant.ContextKeyGatewayModelEffort 传到本层，覆盖客户端自带的推理字段。
+
+func gatewayEffortContext(t *testing.T, effort string) *gin.Context {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(c, constant.ContextKeyGatewayModelEffort, effort)
+	return c
+}
+
+func TestApplyReasoningModelSuffixGatewayEffortOverridesClientField(t *testing.T) {
+	// agent-coder 实测 100% 自带 reasoning_effort=high：网关档位必须覆盖它，
+	// 否则配置里的档位永远不会生效。
+	request := &dto.GeneralOpenAIRequest{Model: "deepseek-v4.1-flash", ReasoningEffort: "high"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.NoError(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, "max"), info, request))
+
+	assert.Equal(t, "max", request.ReasoningEffort, "出站 reasoning_effort 换成网关档位")
+	require.NotNil(t, info.ReasoningConversion)
+	assert.Equal(t, "enabled", info.ReasoningConversion.Mode)
+	assert.Equal(t, "max", info.ReasoningConversion.Effort)
+	assert.Equal(t, "max", info.ReasoningEffort)
+}
+
+func TestApplyReasoningModelSuffixGatewayEffortOverridesClaudeThinking(t *testing.T) {
+	// Claude 客户端：thinking 预算 + output_config.effort 都要让位给网关档位。
+	request := &dto.ClaudeRequest{
+		Model:    "hw_glm-5.3",
+		Thinking: &dto.Thinking{Type: "enabled"},
+	}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.NoError(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, "high"), info, request))
+
+	assert.Nil(t, request.Thinking, "原生 thinking 被档位意图取代")
+	require.NotNil(t, info.ReasoningConversion)
+	assert.Equal(t, "enabled", info.ReasoningConversion.Mode)
+	assert.Equal(t, "high", info.ReasoningConversion.Effort)
+}
+
+func TestApplyReasoningModelSuffixGatewayEffortNoneDisables(t *testing.T) {
+	request := &dto.GeneralOpenAIRequest{Model: "deepseek-v4.1-flash", ReasoningEffort: "high"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.NoError(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, "none"), info, request))
+
+	assert.Equal(t, "none", request.ReasoningEffort)
+	require.NotNil(t, info.ReasoningConversion)
+	assert.Equal(t, "disabled", info.ReasoningConversion.Mode)
+	assert.Equal(t, "none", info.ReasoningConversion.Effort)
+}
+
+func TestApplyReasoningModelSuffixGatewayEffortBeatsModelModifier(t *testing.T) {
+	// 模型名自带的 @effort 修饰符也要让位：档位是管理员对本次请求的裁决。
+	request := &dto.GeneralOpenAIRequest{Model: "deepseek-v4.1-flash@effort:low"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.NoError(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, "max"), info, request))
+
+	assert.Equal(t, "deepseek-v4.1-flash", info.UpstreamModelName)
+	assert.Equal(t, "max", request.ReasoningEffort)
+	require.NotNil(t, info.ReasoningConversion)
+	assert.Equal(t, "max", info.ReasoningConversion.Effort)
+}
+
+func TestApplyReasoningModelSuffixNoGatewayEffortKeepsAgentDefault(t *testing.T) {
+	// 不配置就使用 agent 默认：网关不下发档位时客户端字段原样保留。
+	request := &dto.GeneralOpenAIRequest{Model: "hw_glm-5.3", ReasoningEffort: "high"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.NoError(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, ""), info, request))
+
+	assert.Equal(t, "high", request.ReasoningEffort)
+	assert.Nil(t, info.ReasoningConversion)
+}
+
+func TestApplyReasoningModelSuffixInvalidClientReasoningNotRejectedByGatewayEffort(t *testing.T) {
+	// 客户端的推理字段本来就要被档位覆盖：它格式错误时不能让请求 400
+	// （没有档位时这样的请求是原样透传的）。
+	request := &dto.GeneralOpenAIRequest{Model: "deepseek-v4.1-flash", ReasoningEffort: "turbo"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.NoError(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, "max"), info, request))
+
+	assert.Equal(t, "max", request.ReasoningEffort)
+	require.NotNil(t, info.ReasoningConversion)
+	assert.Equal(t, "max", info.ReasoningConversion.Effort)
+}
+
+func TestApplyReasoningModelSuffixInvalidClientReasoningStillRejectedWithoutGatewayEffort(t *testing.T) {
+	// 没有网关档位时行为不变：模型名 modifier 仍让非法客户端字段报错。
+	request := &dto.GeneralOpenAIRequest{Model: "deepseek-v4.1-flash@effort:low", ReasoningEffort: "turbo"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.Error(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, ""), info, request))
+}
+
+func TestApplyReasoningModelSuffixInvalidGatewayEffortIgnored(t *testing.T) {
+	// 非法值在配置保存时已被拒；运行期读到脏值时退回 agent 默认而不是报错。
+	request := &dto.GeneralOpenAIRequest{Model: "hw_glm-5.3", ReasoningEffort: "high"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: request.Model,
+		Request:         request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: request.Model},
+	}
+
+	require.NoError(t, ApplyReasoningModelSuffix(gatewayEffortContext(t, "ultra"), info, request))
+
+	assert.Equal(t, "high", request.ReasoningEffort)
+	assert.Nil(t, info.ReasoningConversion)
+}

@@ -157,7 +157,7 @@ affinity:
 - **不受 Intelligent Routing 开关控制** —— 它是 new-api 全局能力，只要规则存在就生效（ModelNameMappingMiddleware 注册在网关策略中间件之前）。
 - 规则**按列表顺序**逐条匹配，**首条命中即替换**，未命中继续往下。
 - 以 \`*\` 结尾的模式做**前缀匹配**（区分大小写，\`Sonnet*\` 匹配 \`Sonnet-4\`）；其余为精确匹配。
-- 字段缺省（YAML 里没有）时使用**编译内置默认**：
+- 字段缺省（YAML 里没有）或设为空列表 \`[]\` 时**不做任何映射**。示例：
 
 \`\`\`yaml
 model_name_mapping:
@@ -166,7 +166,22 @@ model_name_mapping:
   - "Haiku*: auto-free-height"
 \`\`\`
 
-- 设为空列表 \`[]\` 可**完全关闭**映射。
+### 推理档位（effort）
+
+替换值里每个模型名可以带一对括号声明推理档位：
+
+\`\`\`yaml
+model_name_mapping:
+  - 'agent-coder: hw_glm-5.3(high),glm-5.3-flash'
+  - 'agent-searcher: [01-08]night-model(low),day-model'
+\`\`\`
+
+- 括号只认 \`none\` / \`minimal\` / \`low\` / \`medium\` / \`high\` / \`xhigh\` / \`max\`，写错在保存时报错，不会带着括号去路由。
+- 档位**逐条目生效**：上例只有 \`hw_glm-5.3\` 按 high 发往上游，failover 到 \`glm-5.3-flash\` 时不带档位。可与时间窗组合。
+- 配了档位就**覆盖客户端自带的推理字段**（\`reasoning_effort\` / \`thinking\` 等）；不写括号、且模型没有内置默认档位时，保持 agent 自己的默认。
+- 内置默认档位：\`deepseek-v4.1-flash\` → \`max\`（直接请求该模型时同样生效）。
+- 渠道开启「透传请求体」或全局透传时档位**不生效**（透传保证 body 逐字节不变）。
+- 渠道 \`param_override\` 里若显式设置了 \`reasoning_effort\` / \`reasoning\` / \`thinking\`，它在出站前最后一步应用，**优先于档位**。
 
 ### 注意
 
